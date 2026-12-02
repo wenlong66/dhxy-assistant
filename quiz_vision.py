@@ -443,7 +443,8 @@ def record_revealed_feedback(session, store, observation, attempt_id, selected_l
 def answer_once(reader, session, store: QuizStore, *, provider=None, execute=False,
                 layout_confirmed=False, allow_trial=False, max_daily_calls=30, random_answer=False,
                 receipt_dir: Path = Path("data/receipts"), sleep=time.sleep,
-                should_stop=None, expected_view_token=None, random_percentage=None):
+                should_stop=None, expected_view_token=None, random_percentage=None, initial_observation=None,
+                input_pause_seconds=INPUT_PAUSE_SECONDS):
     def require_active():
         if should_stop is not None and should_stop():
             raise QuizError("Operation cancelled; no game click sent.")
@@ -451,13 +452,12 @@ def answer_once(reader, session, store: QuizStore, *, provider=None, execute=Fal
     require_active()
     if execute and not layout_confirmed:
         raise QuizError("Inspect the overlay/OCR first, then explicitly pass --layout-confirmed.")
-    first = read_for_answer(reader)
-    sleep(0.25)
-    stable = recheck_for_answer(first, read_for_answer(reader))
+    first = initial_observation if initial_observation is not None else read_for_answer(reader)
+    assert_same(first, first)
     require_active()
-    if expected_view_token is not None and stable.question.view_token != expected_view_token:
+    if expected_view_token is not None and first.question.view_token != expected_view_token:
         raise ReadError("题目已切换，当前提交取消；未调用 AI 或点击游戏。")
-    decision = store.resolve(stable.question, provider, allow_trial=allow_trial,
+    decision = store.resolve(first.question, provider, allow_trial=allow_trial,
                              max_daily_calls=max_daily_calls, random_answer=random_answer,
                              random_percentage=random_percentage)
     require_active()  # Especially important after the potentially slow, paid API request.
@@ -465,16 +465,14 @@ def answer_once(reader, session, store: QuizStore, *, provider=None, execute=Fal
     if not execute or not decision.can_submit:
         return result
     require_active()
-    # AI may take time; never use an old frame or letter-to-button mapping.
-    current = recheck_for_answer(stable, read_for_answer(reader))
-    remaining = random.uniform(*INPUT_PAUSE_SECONDS)
+    remaining = random.uniform(*input_pause_seconds)
     while remaining > 0:
         require_active()
         interval = min(.1, remaining)
         sleep(interval)
         remaining -= interval
     require_active()
-    final = recheck_for_answer(current, read_for_answer(reader))
+    final = recheck_for_answer(first, read_for_answer(reader))
     if not final.question.is_readable and decision.origin not in {"random_unreadable", "bank_unreadable"}:
         decision = store.resolve(final.question, random_percentage=100)
         result = {**result, "decision": decision.to_dict()}

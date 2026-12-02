@@ -10,6 +10,7 @@ from dataclasses import replace
 import numpy as np
 
 from maa_adapter import ROOT
+from exam_quiz import ExamQuizReader
 from local_vision import contains, scaled_roi
 from quiz_core import Question, QuizError, digest, game_day, normalize
 from quiz_vision import (UNREADABLE_CHARACTERS, Layout, Observation, QuestionReadError, QuizReader, ReadError, join_blocks,
@@ -182,6 +183,7 @@ class UnifiedQuizReader:
     def __init__(self, session, layout, scope):
         self.dali = QuizReader(session, layout, scope)
         self.popup = RingQuizReader(session, scope)
+        self.exam = ExamQuizReader(session, scope)
 
     def confirm_retry(self):
         self.popup.confirm_retry()
@@ -199,5 +201,15 @@ class UnifiedQuizReader:
                 return self.popup._observation(fields, regions, (frame.shape[1], frame.shape[0]), captured, frame)
             except QuestionReadError:
                 raise
-            except QuizError as exc:
-                raise ReadError(str(exc)) from exc
+            except QuizError:
+                regions = self.exam.layout.scaled(frame.shape[1], frame.shape[0])
+                fields = {name: (read_question_blocks(self.exam.session, frame, roi, self.exam.layout.minimum)
+                                 if name == "question" else self.exam.session.ocr(
+                                     frame, roi, single_line=name.startswith("label_")))
+                          for name, roi in regions.items()}
+                try:
+                    return self.exam.parse(fields, (frame.shape[1], frame.shape[0]), captured, frame)
+                except QuestionReadError:
+                    raise
+                except QuizError as exc:
+                    raise ReadError(str(exc)) from exc

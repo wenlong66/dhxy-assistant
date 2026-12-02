@@ -10,7 +10,7 @@ from PIL import Image
 
 from daily_tasks import DailyStopped, DailyView
 from puzzle_tasks import (BOARD, TILE_BOXES, PuzzleSolver, corner_order, next_swap,
-                          puzzle_state, puzzle_tiles, puzzle_visible, same_tiles)
+                          puzzle_state, puzzle_tiles, puzzle_visible, same_tiles, swap_plan)
 from quiz_core import QuizError
 from quiz_vision import TextBlock
 from ring_tasks import RingRunner
@@ -79,15 +79,14 @@ class PuzzleParsingTests(unittest.TestCase):
         for (name, artwork), order in itertools.product(ARTWORKS, itertools.permutations(range(4))):
             with self.subTest(artwork=name, order=order):
                 self.assertEqual(corner_order(puzzle_tiles(puzzle(order, artwork=artwork))), order)
-                count = 0
+                plan = swap_plan(order)
+                self.assertLessEqual(len(plan), 3)
                 current = order
-                while pair := next_swap(current):
-                    first, second = pair
+                for first, second in plan:
                     current = tuple(current[second] if i == first else current[first] if i == second else tile
                                     for i, tile in enumerate(current))
-                    count += 1
-                self.assertLessEqual(count, 3)
                 self.assertEqual(current, (0, 1, 2, 3))
+                self.assertEqual(bool(plan), order != (0, 1, 2, 3))
 
     def test_scaled_artwork_keeps_corner_assignments(self):
         for (name, artwork), order, (width, height) in itertools.product(
@@ -188,9 +187,9 @@ class PuzzleRunnerTests(unittest.TestCase):
         unreadable = DailyView(current.frame, [b for b in current.blocks if "秒" not in b.text])
         self.feed(puzzle(), puzzle(), puzzle(), unreadable)
         started = self.now
-        with self.assertRaisesRegex(QuizError, "倒计时无法确认"):
+        with self.assertRaisesRegex(QuizError, "计划已执行完毕.*仍在倒计时"):
             self.solver.run(puzzle())
-        self.assertGreaterEqual(self.now - started, 3)
+        self.assertGreaterEqual(self.now - started, 5)
         self.assertEqual(self.session.click.call_count, 2)
 
     def test_unreadable_timer_before_click_still_prevents_input(self):
@@ -218,13 +217,98 @@ class PuzzleRunnerTests(unittest.TestCase):
             self.solver.run(puzzle())
         self.assertEqual(self.session.click.call_count, 2)
 
-    def test_verifies_swap_before_solving_next_pair(self):
+    def test_executes_both_planned_swaps_before_final_confirmation(self):
         start = puzzle((1, 0, 3, 2))
         middle = puzzle((0, 1, 3, 2), used=1)
         self.feed(start, start, start, middle, middle, middle, middle, screen())
         self.solver.run(start)
         assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list],
                                TILE_BOXES[0], TILE_BOXES[1], TILE_BOXES[2], TILE_BOXES[3])
+
+    def test_waits_after_swap_before_capturing_next_step_baseline(self):
+        first = puzzle((1, 0, 3, 2))
+        middle = puzzle((0, 1, 3, 2), used=1)
+        swapped_at = first_capture_delay = None
+
+        def click(*_):
+            nonlocal swapped_at
+            if self.session.click.call_count == 2:
+                swapped_at = self.now
+
+        def read():
+            nonlocal first_capture_delay
+            clicks = self.session.click.call_count
+            if clicks == 2 and first_capture_delay is None:
+                first_capture_delay = self.now - swapped_at
+            if clicks >= 4:
+                current = screen()
+            elif clicks >= 2 and self.now - swapped_at >= .2:
+                current = middle
+            else:
+                current = first
+            self.runner.view = DailyView(current.frame, current.blocks, self.now)
+            return self.runner.view
+
+        self.session.click.side_effect = click
+        self.runner.read = read
+        with patch("puzzle_tasks.random.uniform", side_effect=lambda low, high: low):
+            self.assertFalse(puzzle_visible(self.solver.run(first)))
+        self.assertGreaterEqual(first_capture_delay, 1.0)
+        self.assertLessEqual(first_capture_delay, 1.5)
+        self.assertEqual(self.session.click.call_count, 4)
+
+    def test_stop_during_swap_settle_wait_prevents_next_baseline_and_click(self):
+        current = puzzle((1, 0, 3, 2))
+        self.feed(current)
+        self.runner.read = MagicMock(wraps=self.runner.read)
+        sleep = self.runner.sleep
+
+        def wait(seconds):
+            sleep(seconds)
+            if self.session.click.call_count == 2:
+                self.runner.should_stop = lambda: True
+
+        self.runner.sleep = wait
+        with self.assertRaises(DailyStopped):
+            self.solver.run(current)
+        self.assertEqual(self.runner.read.call_count, 3)
+        self.assertEqual(self.session.click.call_count, 2)
+
+    def test_three_swaps_have_two_settle_waits_and_six_normal_click_pauses(self):
+        first = puzzle((1, 2, 3, 0))
+        second = puzzle((0, 2, 3, 1), used=2)
+        third = puzzle((0, 1, 3, 2), used=4)
+        self.feed(first, first, first, second, second, second, second,
+                  third, third, third, third, screen())
+        started = self.now
+        with patch("puzzle_tasks.random.uniform", side_effect=(.3, .4, 1.0, .5, .6, 1.5, .7, .8)) as delay:
+            self.assertFalse(puzzle_visible(self.solver.run(first)))
+        click_pause = unittest.mock.call(.3, 1.0)
+        settle_pause = unittest.mock.call(1.0, 1.5)
+        self.assertEqual(delay.call_args_list, [click_pause, click_pause, settle_pause,
+                                               click_pause, click_pause, settle_pause,
+                                               click_pause, click_pause])
+        self.assertAlmostEqual(self.now - started, 5.8)
+        self.assertEqual(self.session.click.call_count, 6)
+
+    def test_initial_plan_finishes_before_checking_result_despite_pixel_drift(self):
+        shifted = tuple(np.minimum(tile.astype(int) + 8, 255).astype(np.uint8) for tile in PORTRAIT_SOLVED)
+        first = puzzle((1, 3, 0, 2), artwork=PORTRAIT_SOLVED)
+        views = (first, puzzle((0, 3, 1, 2), used=1, artwork=shifted),
+                 puzzle((0, 1, 3, 2), used=2, artwork=shifted), screen())
+
+        def read():
+            current = views[min(self.session.click.call_count // 2, 3)]
+            self.runner.view = DailyView(current.frame, current.blocks, self.now)
+            return self.runner.view
+
+        self.runner.read = read
+        with patch("puzzle_tasks.corner_order", wraps=corner_order) as recognize:
+            self.assertFalse(puzzle_visible(self.solver.run(first)))
+        recognize.assert_called_once()
+        assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list],
+                               TILE_BOXES[0], TILE_BOXES[2], TILE_BOXES[1], TILE_BOXES[2],
+                               TILE_BOXES[2], TILE_BOXES[3])
 
     def test_three_swaps_finish_with_no_trial_inputs(self):
         first = puzzle((1, 2, 3, 0))
@@ -313,11 +397,39 @@ class PuzzleRunnerTests(unittest.TestCase):
         self.solver.run(puzzle())
         self.assertEqual(self.session.click.call_count, 2)
 
-    def test_no_confirmed_swap_is_never_retried(self):
+    def test_countdown_after_full_plan_is_never_retried(self):
         self.feed(puzzle())
-        with self.assertRaisesRegex(QuizError, "交换未确认"):
+        with self.assertRaisesRegex(QuizError, "计划已执行完毕.*仍在倒计时"):
             self.solver.run(puzzle())
         self.assertEqual(self.session.click.call_count, 2)
+
+    def test_failed_moves_finish_only_the_initial_plan_then_pause(self):
+        current = puzzle((1, 2, 3, 0))
+        self.feed(current)
+        with patch("puzzle_tasks.corner_order", wraps=corner_order) as recognize:
+            with self.assertRaisesRegex(QuizError, "计划已执行完毕.*仍在倒计时"):
+                self.solver.run(current)
+        recognize.assert_called_once()
+        self.assertEqual(self.session.click.call_count, 6)
+
+    def test_insufficient_budget_for_whole_plan_prevents_all_input(self):
+        current = puzzle((1, 2, 3, 0), used=5)
+        self.feed(current)
+        with self.assertRaisesRegex(QuizError, "不足以执行完整计划"):
+            self.solver.run(current)
+        self.session.click.assert_not_called()
+
+    def test_early_page_exit_cancels_remaining_planned_clicks(self):
+        current = puzzle((1, 2, 3, 0))
+        self.feed(current, current, current, screen())
+        self.assertFalse(puzzle_visible(self.solver.run(current)))
+        self.assertEqual(self.session.click.call_count, 2)
+
+    def test_already_solved_waits_for_page_exit_without_clicking(self):
+        current = puzzle((0, 1, 2, 3))
+        self.feed(current, screen())
+        self.assertFalse(puzzle_visible(self.solver.run(current)))
+        self.session.click.assert_not_called()
 
     def test_time_or_operation_budget_shortage_prevents_input(self):
         for current in (puzzle(used=9), puzzle(seconds=3)):

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import random
 import re
-import time
 
 import numpy as np
 
@@ -24,6 +23,7 @@ FADE_MINIMUM = .7
 FADE_MAXIMUM = .3
 FRAME_RED_GREEN_MINIMUM = 10
 FRAME_GREEN_BLUE_MINIMUM = 15
+SWAP_SETTLE_SECONDS = (1.0, 1.5)
 
 
 def puzzle_visible(view):
@@ -90,6 +90,16 @@ def next_swap(order):
     return next(((slot, order.index(slot)) for slot, tile in enumerate(order) if slot != tile), None)
 
 
+def swap_plan(order):
+    plan = ()
+    while pair := next_swap(order):
+        first, second = pair
+        plan = (*plan, pair)
+        order = tuple(order[second] if i == first else order[first] if i == second else tile
+                      for i, tile in enumerate(order))
+    return plan
+
+
 def same_tiles(before, after):
     m = EDGE_MARGIN
     return all(a.shape == b.shape and float(np.abs(a[m:-m, m:-m].astype(float) -
@@ -113,48 +123,33 @@ class PuzzleSolver:
             raise QuizError("拼图或操作次数在等待期间变化，未点击。")
         self.runner.tap(current, TILE_BOXES[index], urgent=True)
 
-    def verify_swap(self, before, pair, used):
-        expected = tuple(before[pair[1]] if i == pair[0] else before[pair[0]] if i == pair[1] else tile
-                         for i, tile in enumerate(before))
-        deadline = time.monotonic() + 3
-        while True:
-            current = self.runner.read()
-            if not puzzle_visible(current):
-                return current
-            try:
-                fresh_used, _, _ = puzzle_state(current)
-            except QuizError:
-                # The success toast can obscure the timer before the puzzle closes itself.
-                if time.monotonic() >= deadline:
-                    raise
-            else:
-                tiles = puzzle_tiles(current)
-                if fresh_used > used and fresh_used <= used + 2 and same_tiles(expected, tiles):
-                    return current
-            if time.monotonic() >= deadline:
-                raise QuizError("拼图交换未确认，已暂停，未重复点击或试错。")
-            self.runner.sleep(self.runner.options.poll_seconds)
-
     def run(self, view):
-        for _ in range(3):
+        _, remaining, seconds = puzzle_state(view)
+        plan = swap_plan(corner_order(puzzle_tiles(view)))
+        if plan and (remaining < 2 * len(plan) or seconds < 4):
+            raise QuizError("拼图剩余次数或时间不足以执行完整计划，未尝试交换。")
+        steps = "、".join(f"{first + 1}↔{second + 1}" for first, second in plan)
+        self.runner.emit(f"首帧确认2×2拼图，计划{len(plan)}次交换、{2 * len(plan)}次点击：{steps or '已复原'}。")
+        for pair in plan:
+            if not puzzle_visible(view):
+                self.runner.emit("拼图界面已退出，交回活动流程继续检查。")
+                return view
             used, remaining, seconds = puzzle_state(view)
             tiles = puzzle_tiles(view)
-            pair = next_swap(corner_order(tiles))
-            if pair is None:
-                return self.runner.until(lambda v: not puzzle_visible(v), "拼图已复原但页面仍未关闭，请人工核对。", 5)
             if remaining < 2 or seconds < 4:
-                raise QuizError("拼图剩余次数或时间不足，未尝试交换。")
-            self.runner.emit(f"识别到2×2拼图，交换第{pair[0] + 1}块与第{pair[1] + 1}块。")
+                raise QuizError("拼图剩余次数或时间不足，未继续执行计划。")
+            self.runner.emit(f"按首帧计划交换第{pair[0] + 1}块与第{pair[1] + 1}块。")
             self.tap_tile(view, pair[0], tiles, used)
             current = self.runner.read()
             selected_used, _, _ = puzzle_state(current)
             if not used <= selected_used <= used + 1 or not same_tiles(tiles, puzzle_tiles(current)):
                 raise QuizError("选择第一块后拼图已变化，未点击第二块。")
             self.tap_tile(current, pair[1], tiles, selected_used)
-            view = self.verify_swap(tiles, pair, used)
-            if not puzzle_visible(view):
-                self.runner.emit("拼图界面已退出，交回活动流程继续检查。")
-                return view
-        if next_swap(corner_order(puzzle_tiles(view))) is not None:
-            raise QuizError("拼图交换3次后仍未复原，未继续试错。")
-        return self.runner.until(lambda v: not puzzle_visible(v), "拼图页面仍未关闭，请人工核对。", 5)
+            if pair != plan[-1]:
+                self.runner.sleep(random.uniform(*SWAP_SETTLE_SECONDS))
+                self.runner.check_stop()
+                view = self.runner.read()
+        view = self.runner.until(lambda v: not puzzle_visible(v),
+                                 "拼图计划已执行完毕，但页面仍在倒计时，已暂停，未追加点击或试错。", 5)
+        self.runner.emit("拼图界面已退出，交回活动流程继续检查。")
+        return view

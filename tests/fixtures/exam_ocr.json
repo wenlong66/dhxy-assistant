@@ -1,0 +1,18 @@
+{
+  "note": "Manually transcribed from the supplied township-exam screenshot; scores and boxes are test data, not native OCR output. exam_question.png contains only the question and options, without account or chat details.",
+  "size": [834, 470],
+  "fields": {
+    "question": [
+      {"text": "第1/20题：岳阳楼座落在我国哪个省，毗邻湖北洞庭湖", "score": 0.99, "box": [250, 171, 368, 17]},
+      {"text": "，风景优美？", "score": 0.99, "box": [250, 190, 85, 17]}
+    ],
+    "label_A": [{"text": "A", "score": 0.99, "box": [263, 274, 17, 20]}],
+    "label_B": [{"text": "B", "score": 0.99, "box": [450, 274, 17, 20]}],
+    "label_C": [{"text": "C", "score": 0.99, "box": [263, 341, 17, 20]}],
+    "label_D": [{"text": "D", "score": 0.99, "box": [450, 341, 17, 20]}],
+    "option_A": [{"text": "湖北省", "score": 0.99, "box": [286, 276, 49, 17]}],
+    "option_B": [{"text": "河南省", "score": 0.99, "box": [473, 276, 49, 17]}],
+    "option_C": [{"text": "河北省", "score": 0.99, "box": [286, 343, 49, 17]}],
+    "option_D": [{"text": "湖南省", "score": 0.99, "box": [473, 343, 49, 17]}]
+  }
+}

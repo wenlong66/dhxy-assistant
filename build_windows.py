@@ -17,7 +17,7 @@ from setup_ocr import FILES, verify_models
 ROOT = Path(__file__).resolve().parent
 APP_NAME = "DHXY-Assistant"
 RELEASE_FILES = (
-    "config/connection.example.json", "config/dali.layout.json", "config/ring.layout.json",
+    "config/connection.example.json", "config/dali.layout.json", "config/ring.layout.json", "config/exam.layout.json",
     "config/ai.example.json", "assets/resource/pipeline/dali.json",
     *(f"assets/resource/model/ocr/{name}" for name in FILES),
     "docs/EMULATOR.md", "docs/GUI.md", "docs/WINDOWS_BUILD.md",
@@ -93,7 +93,7 @@ def build():
     if not result.get("ok") or result.get("bits") != 64 or Path(result["root"]) != bundle:
         raise RuntimeError(f"Portable self-test failed; see {report}")
     if (bundle / "data").exists() or {p.name for p in (bundle / "config").iterdir()} != {
-            "connection.example.json", "dali.layout.json", "ring.layout.json", "ai.example.json"}:
+            "connection.example.json", "dali.layout.json", "ring.layout.json", "exam.layout.json", "ai.example.json"}:
         raise RuntimeError("Unexpected runtime data or local config in release; ZIP was not created.")
     archive = shutil.make_archive(str(release), "zip", root_dir=release)
     print(f"\nPortable app: {bundle}\nZIP: {archive}\nSelf-test: {report}", flush=True)

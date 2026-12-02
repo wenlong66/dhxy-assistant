@@ -6,7 +6,7 @@ import re
 import time
 
 from daily_tasks import DailyRunner, DailyStopped, compact
-from local_vision import scaled_roi
+from local_vision import color_fraction, scaled_roi
 from quiz_core import QuizError
 from quiz_vision import INPUT_PAUSE_SECONDS, ReadError, join_blocks
 from puzzle_tasks import PuzzleSolver, puzzle_visible
@@ -22,6 +22,7 @@ MAX_SCROLLS = 6
 SWIPE_MS = 400
 STALL_SECONDS = 180
 QUIZ_RETRY_PAUSE_SECONDS = (1.0, 2.0)
+QUIZ_RETRY_FAST_POLL_SECONDS = 10.0
 MONSTER_ACTIONS = {"夺魄妖王": "看你往哪里跑。", "斗志幻影": "切磋一番"}
 MONSTER_TITLE = (575, 170, 150, 40)
 MONSTER_OPTIONS = (535, 275, 245, 115)
@@ -30,6 +31,20 @@ QUIZ_FAILURE_DISMISS = (260, 395, 290, 55)
 DAILY_TAB = (680, 78, 60, 28)
 EVENTS_TAB = (755, 78, 65, 28)
 TAB_BRIGHTNESS = 150
+MAX_DAILY_TAB_CLICKS = 2
+SKILL_BOOK_NPC_NAME = (620, 172, 70, 30)
+SKILL_BOOK_NPC_OPTIONS = (545, 280, 245, 50)
+SKILL_BOOK_TITLE = (330, 55, 180, 35)
+SKILL_BOOK_INFO = (370, 105, 285, 115)
+SKILL_BOOK_NAME = (440, 105, 210, 30)
+SKILL_BOOK_AMOUNT_LABEL = (375, 310, 85, 35)
+SKILL_BOOK_AMOUNT_VALUE = (525, 312, 25, 28)
+SKILL_BOOK_SUBMIT_TEXT = (450, 345, 130, 50)
+SKILL_BOOK_SUBMIT_BUTTON = (455, 352, 120, 35)
+SKILL_BOOK_SUBMIT_PATCH = (460, 356, 110, 25)
+SKILL_BOOK_BUTTON_MINIMUM_COVERAGE = .6
+SKILL_BOOK_BUTTON_BGR_MIN = (125, 145, 0)
+SKILL_BOOK_BUTTON_BGR_MAX = (255, 255, 160)
 
 
 def daily_tracker_selected(view):
@@ -56,6 +71,44 @@ def monster_dialog(view):
     view.find(name, MONSTER_TITLE)
     view.find("再见", MONSTER_OPTIONS)
     return view.find(MONSTER_ACTIONS[name], MONSTER_OPTIONS)
+
+
+def skill_book_dialog(view):
+    if view.text(SKILL_BOOK_NPC_NAME) != "路人":
+        return None
+    if not any(compact(b.text) == RING_NAME for b in view.inside(SKILL_BOOK_NPC_OPTIONS)):
+        return None
+    return view.find(RING_NAME, SKILL_BOOK_NPC_OPTIONS)
+
+
+def handin_popup(view):
+    return (view.text(SKILL_BOOK_TITLE) == "上交物品"
+            or (view.text(SKILL_BOOK_AMOUNT_LABEL) == "上交数量" and "【类型】" in view.text(SKILL_BOOK_INFO)))
+
+
+def handin_visible(view):
+    return handin_popup(view) or skill_book_dialog(view) is not None
+
+
+def skill_book_popup(view):
+    return handin_popup(view) and bool(re.search(
+        r"【类型】召唤兽技能书(?:【|$)", view.text(SKILL_BOOK_INFO)))
+
+
+def skill_book_item(view):
+    if view.text(SKILL_BOOK_TITLE) != "上交物品" or not skill_book_popup(view):
+        raise QuizError("未确认已校准的技能书上交窗口，未上交物品。")
+    name = view.text(SKILL_BOOK_NAME)
+    if (not name or view.text(SKILL_BOOK_AMOUNT_LABEL) != "上交数量"
+            or view.text(SKILL_BOOK_AMOUNT_VALUE) != "1"):
+        raise QuizError("技能书名称或上交数量1无法确认，未上交。")
+    if view.text(SKILL_BOOK_SUBMIT_TEXT) != "上交":
+        raise QuizError("技能书「上交」按钮无法确认，未点击。")
+    coverage = color_fraction(view.frame, scaled_roi(SKILL_BOOK_SUBMIT_PATCH, view.width, view.height),
+                              SKILL_BOOK_BUTTON_BGR_MIN, SKILL_BOOK_BUTTON_BGR_MAX)
+    if coverage < SKILL_BOOK_BUTTON_MINIMUM_COVERAGE:
+        raise QuizError("技能书「上交」不可用，可能缺少技能书；已暂停，未购买或上交。")
+    return name
 
 
 def ring_tracker(view):
@@ -112,8 +165,8 @@ def claim_npc_visible(view):
 
 
 def ring_started(view):
-    return (monster_dialog(view) or puzzle_visible(view) or quiz_visible(view) or quiz_failure_visible(view)
-            or (world_visible(view) and ring_tracker(view)))
+    return (handin_visible(view) or monster_dialog(view) or puzzle_visible(view)
+            or quiz_visible(view) or quiz_failure_visible(view) or (world_visible(view) and ring_tracker(view)))
 
 
 def final_tracker_missing(view):
@@ -142,30 +195,39 @@ class RingRunner(DailyRunner):
         self.on_quiz_retry = on_quiz_retry
 
     def select_daily_tracker(self, view):
-        self.check_stop()
-        self._check_tap_view(view)
-        selected = daily_tracker_selected(view)
-        if selected is None:
-            raise QuizError("右侧日常／活动页签状态无法确认，未点击。")
-        if selected:
-            return view
-        self.sleep(random.uniform(*INPUT_PAUSE_SECONDS))
-        self.check_stop()
-        current = self.read()
-        if (current.width, current.height) != (view.width, view.height):
-            raise QuizError("画面分辨率已变化，未切换日常页签。")
-        if monster_dialog(current) or puzzle_visible(current) or quiz_visible(current) or quiz_failure_visible(current):
-            return current
-        selected = daily_tracker_selected(current)
-        if selected is None:
-            raise QuizError("右侧页签在等待期间无法确认，未点击。")
-        if selected:
-            return current
-        self.emit("先切换右侧日常页签，再检查首项200环任务。")
-        self.tap(current, current.find("日常", DAILY_TAB), urgent=True)
-        return self.until(lambda v: quiz_visible(v) or quiz_failure_visible(v) or monster_dialog(v)
-                          or puzzle_visible(v) or daily_tracker_selected(v) is True,
-                          "右侧日常页签尚未选中，已暂停，未重复点击。", 10)
+        size = (view.width, view.height)
+        for attempt in range(MAX_DAILY_TAB_CLICKS):
+            self.check_stop()
+            self._check_tap_view(view)
+            if attempt and (handin_visible(view) or monster_dialog(view) or puzzle_visible(view)
+                            or quiz_visible(view) or quiz_failure_visible(view)):
+                return view
+            selected = daily_tracker_selected(view)
+            if selected is None:
+                raise QuizError("右侧日常／活动页签状态无法确认，未点击。")
+            if selected:
+                return view
+            self.sleep(random.uniform(*INPUT_PAUSE_SECONDS))
+            self.check_stop()
+            current = self.read()
+            if (current.width, current.height) != size:
+                raise QuizError("画面分辨率已变化，未切换日常页签。")
+            if (handin_visible(current) or monster_dialog(current) or puzzle_visible(current)
+                    or quiz_visible(current) or quiz_failure_visible(current)):
+                return current
+            selected = daily_tracker_selected(current)
+            if selected is None:
+                raise QuizError("右侧页签在等待期间无法确认，未点击。")
+            if selected:
+                return current
+            self.emit("日常页签尚未选中，重新确认后再切换一次。" if attempt
+                      else "先切换右侧日常页签，再检查首项200环任务。")
+            self.tap(current, current.find("日常", DAILY_TAB), urgent=True)
+            if attempt + 1 < MAX_DAILY_TAB_CLICKS:
+                view = self.read()
+        return self.until(lambda v: handin_visible(v) or quiz_visible(v) or quiz_failure_visible(v)
+                          or monster_dialog(v) or puzzle_visible(v) or daily_tracker_selected(v) is True,
+                          "右侧日常页签重试后仍未选中，已暂停，不再追加点击。", 10)
 
     def dismiss_quiz_failure(self, view):
         self.check_stop()
@@ -173,17 +235,10 @@ class RingRunner(DailyRunner):
         if not quiz_failure_visible(view):
             raise QuizError("未确认已校准的答错对话，未点击。")
         name = compact(view.text(QUIZ_FAILURE_NAME))
-        self.sleep(random.uniform(*INPUT_PAUSE_SECONDS))
-        self.check_stop()
-        current = self.read()
-        if (current.width, current.height) != (view.width, view.height):
-            raise QuizError("画面分辨率已变化，未关闭答错对话。")
-        if not quiz_failure_visible(current) or compact(current.text(QUIZ_FAILURE_NAME)) != name:
-            return current
-        self.emit(f"检测到{name}答错对话，关闭后重新识别题目作答。")
-        self.tap(current, QUIZ_FAILURE_DISMISS, urgent=True)
-        current = self.until(lambda v: not quiz_failure_visible(v),
-                             "答错对话尚未关闭，已暂停，未重复点击。", 10)
+        self.emit(f"检测到{name}答错对话，直接关闭，返回日常续环后重新答题。")
+        self.tap(view, QUIZ_FAILURE_DISMISS, urgent=True)
+        current = self.until(lambda v: not quiz_failure_visible(v) and world_visible(v) and not quiz_visible(v),
+                             "答错对话尚未关闭或未返回主界面，已暂停，未重复点击。", 10)
         self.check_stop()
         if self.on_quiz_retry is not None:
             self.on_quiz_retry()
@@ -220,8 +275,8 @@ class RingRunner(DailyRunner):
             raise QuizError("画面分辨率已变化，未点击200环，请重新检查。")
         if fresh is not None and fresh[0] is not None and fresh[0] < tracked[0]:
             raise QuizError("200环进度倒退或识别不稳定，未点击。")
-        if (monster_dialog(current) or puzzle_visible(current) or quiz_visible(current) or quiz_failure_visible(current)
-                or not world_visible(current) or daily_tracker_selected(current) is not True
+        if (handin_visible(current) or monster_dialog(current) or puzzle_visible(current)
+                or quiz_visible(current) or quiz_failure_visible(current) or not world_visible(current) or daily_tracker_selected(current) is not True
                 or fresh is None or fresh[0] != tracked[0]
                 or "自动寻路" in current.text((275, 350, 280, 55))):
             self.emit("点击前任务或页面正在推进，取消本次点击，继续截图检查。")
@@ -317,7 +372,35 @@ class RingRunner(DailyRunner):
         self.emit("本题已提交一次；可靠正确标记已交给统一答题逻辑处理。")
         return self.until(lambda v: not quiz_visible(v), "答题后弹窗仍未关闭，未重复提交。", 10)
 
+    def hand_in_skill_book(self, view):
+        self.check_stop()
+        self._check_tap_view(view)
+        if skill_book_dialog(view) is not None:
+            current = self.refresh_ring_target(view)
+            button = skill_book_dialog(current)
+            if button is None:
+                if ring_started(current):
+                    return current
+                raise QuizError("技能书任务的路人对话在等待期间变化，未点击。")
+            self.tap(current, button, urgent=True)
+            view = self.until(lambda v: handin_popup(v) or (skill_book_dialog(v) is None and ring_started(v)),
+                              "未确认200环选项后的任务画面，未重复点击200环选项。", 10)
+        if not skill_book_popup(view):
+            return view
+        item = skill_book_item(view)
+        current = self.refresh_ring_target(view)
+        if not skill_book_popup(current) and ring_started(current):
+            return current
+        if skill_book_item(current) != item:
+            raise QuizError("待上交技能书在等待期间变化，未上交。")
+        self.emit(f"已确认技能书「{item}」及可用上交按钮，上交1本后等待游戏自动续环。")
+        self.tap(current, SKILL_BOOK_SUBMIT_BUTTON, urgent=True)
+        return self.until(lambda v: not handin_visible(v) and ring_started(v),
+                          "技能书上交后未确认返回任务画面，已暂停，未重复上交。", 10)
+
     def handle_auto_step(self, view):
+        if handin_visible(view):
+            return self.hand_in_skill_book(view)
         if monster_dialog(view):
             view = self.start_monster_battle(view)
             self.emit("已点击开战，等待自动战斗与下一环，不操作战斗。")
@@ -338,14 +421,17 @@ class RingRunner(DailyRunner):
     def run(self):
         progress = previous = None
         entry_pending = True
+        retry_probe_until = 0.0
         is_occluded = final_missing = False
         deadline = time.monotonic() + STALL_SECONDS
         try:
             view = self.read()
-            if not (monster_dialog(view) or puzzle_visible(view) or quiz_visible(view) or quiz_failure_visible(view)):
+            if not (handin_visible(view) or monster_dialog(view) or puzzle_visible(view)
+                    or quiz_visible(view) or quiz_failure_visible(view)):
                 if world_visible(view):
                     view = self.select_daily_tracker(view)
-                if not (monster_dialog(view) or puzzle_visible(view) or quiz_visible(view) or quiz_failure_visible(view)) \
+                if not (handin_visible(view) or monster_dialog(view) or puzzle_visible(view)
+                        or quiz_visible(view) or quiz_failure_visible(view)) \
                         and not (world_visible(view) and ring_tracker(view)):
                     view = self.open_ring(view)
                     entry_pending = False
@@ -367,19 +453,22 @@ class RingRunner(DailyRunner):
                         return self.completed("200环已完成（200/200），结束助手流程。")
                 if quiz_failure_visible(view):
                     view = self.dismiss_quiz_failure(view)
-                    entry_pending = world_visible(view) and not quiz_visible(view)
-                    if entry_pending:
-                        view = self.select_daily_tracker(view)
-                    previous = None
+                    entry_pending = True
+                    view = self.select_daily_tracker(view)
+                    retry_probe_until = time.monotonic() + QUIZ_RETRY_FAST_POLL_SECONDS
+                    retry_tracker = ring_tracker(view)
+                    previous = retry_tracker[0] if retry_tracker else None
                     deadline = time.monotonic() + STALL_SECONDS
                     continue
-                if monster_dialog(view) or puzzle_visible(view):
+                if skill_book_popup(view) or skill_book_dialog(view) is not None or monster_dialog(view) or puzzle_visible(view):
+                    retry_probe_until = 0.0
                     view = self.handle_auto_step(view)
                     entry_pending = False
                     previous = None
                     deadline = time.monotonic() + STALL_SECONDS
                     continue
                 if quiz_visible(view):
+                    retry_probe_until = 0.0
                     entry_pending = False
                     previous = None
                     try:
@@ -409,10 +498,15 @@ class RingRunner(DailyRunner):
                 final_missing = progress == 199 and tracked is None and final_tracker_missing(view)
                 if final_missing and was_final_missing:
                     return self.completed("第199环后日常追踪已消失，200环已完成。")
-                is_world = bool(tracked and world_visible(view))
+                is_handin = handin_popup(view)
+                if is_handin:
+                    entry_pending = False
+                    retry_probe_until = 0.0
+                is_world = bool(not is_handin and tracked and world_visible(view))
                 pathfinding = is_world and "自动寻路" in view.text((275, 350, 280, 55))
                 if pathfinding:
                     entry_pending = False
+                    retry_probe_until = 0.0
                 if entry_pending and is_world and tracked[0] == previous:
                     self.emit(f"点击右侧200环任务，继续第 {progress} 环。")
                     current, clicked = self.tap_first_ring(view, tracked)
@@ -427,7 +521,9 @@ class RingRunner(DailyRunner):
                 previous = tracked[0] if is_world else None
                 if not final_missing and time.monotonic() >= deadline:
                     return self.pause(progress)
-                self.sleep(self.options.probe_seconds)
+                interval = (self.options.poll_seconds if time.monotonic() < retry_probe_until
+                            else self.options.probe_seconds)
+                self.sleep(interval)
                 view = self.read()
         except DailyStopped:
             return {"reason": "stopped", "progress": progress}

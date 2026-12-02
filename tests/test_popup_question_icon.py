@@ -115,7 +115,7 @@ class PopupQuestionIconTests(unittest.TestCase):
             store = QuizStore(":memory:")
             provider = MagicMock()
             try:
-                result = answer_once(reader, session, store, provider=provider, random_percentage=0,
+                result = answer_once(reader, session, store, provider=provider, random_percentage=100,
                                      execute=True, layout_confirmed=True, receipt_dir=Path(folder),
                                      sleep=lambda _: None)
                 self.assertTrue(result["click_sent"])
@@ -243,7 +243,7 @@ class PopupQuestionIconTests(unittest.TestCase):
         original_ocr = session.ocr
         question_roi = Layout.load(ROOT / "config/ring.layout.json").scaled(*REPLAY["size"])["question"]
         def ocr(frame, roi, **kwargs):
-            if roi == question_roi and session.capture.call_count >= 3:
+            if roi == question_roi and session.capture.call_count >= 2:
                 return []
             return original_ocr(frame, roi, **kwargs)
         session.ocr = ocr
@@ -256,7 +256,7 @@ class PopupQuestionIconTests(unittest.TestCase):
                     choose.assert_called_once()
                 self.assertEqual(result["decision"]["origin"], "random_unreadable")
                 self.assertEqual(result["decision"]["answer_text"], "只要天边的明月")
-                self.assertEqual(session.capture.call_count, 4)
+                self.assertEqual(session.capture.call_count, 2)
                 session.click.assert_called_once()
                 store.feedback(result["decision"]["attempt_id"], "correct", "离线反馈")
                 self.assertEqual(store.db.execute("SELECT COUNT(*) FROM answers").fetchone()[0], 0)
@@ -268,9 +268,11 @@ class PopupQuestionIconTests(unittest.TestCase):
         changed = {**FIELDS,
                    "question": [replace(FIELDS["question"][1], text="整段题干识别结果发生明显偏差")],
                    "option_A": [replace(FIELDS["option_A"][0], text="无法稳定识别的歌词")]}
-        for changed_at in (2, 3, 4):
+        for changed_at in (1, 2):
             with self.subTest(changed_at=changed_at), tempfile.TemporaryDirectory() as folder:
                 reader, session = source(unified=True)
+                if changed_at == 1:
+                    read_for_answer(reader)
                 session.capture = MagicMock(wraps=session.capture)
                 original_ocr = session.ocr
                 def ocr(frame, roi, **kwargs):
@@ -287,7 +289,7 @@ class PopupQuestionIconTests(unittest.TestCase):
                     with patch("quiz_core.random.choice", return_value=("B", FIELDS["option_B"][0].text)) as choose, \
                             patch("quiz_vision.random.uniform", return_value=.6):
                         result = answer_once(reader, session, store, provider=provider,
-                                             random_percentage=0 if changed_at == 2 else 100,
+                                             random_percentage=100,
                                              execute=True, layout_confirmed=True, receipt_dir=Path(folder),
                                              sleep=pauses.append)
                     self.assertTrue(result["click_sent"])
@@ -295,8 +297,8 @@ class PopupQuestionIconTests(unittest.TestCase):
                     self.assertEqual(result["decision"]["label"], "B")
                     choose.assert_called_once()
                     provider.answer.assert_not_called()
-                    self.assertAlmostEqual(sum(pauses[1:]), .6)
-                    self.assertEqual(session.capture.call_count, 4)
+                    self.assertAlmostEqual(sum(pauses), .6)
+                    self.assertEqual(session.capture.call_count, 2)
                     session.click.assert_called_once()
                     with self.assertRaises(QuizError):
                         answer_once(reader, session, store, execute=True, layout_confirmed=True,
@@ -330,12 +332,13 @@ class PopupQuestionIconTests(unittest.TestCase):
                 store = QuizStore(":memory:")
                 try:
                     with patch("quiz_core.random.choice", return_value=("B", FIELDS["option_B"][0].text)) as choose:
-                        result = answer_once(reader, session, store, provider=provider, random_percentage=0,
+                        result = answer_once(reader, session, store, provider=provider,
+                                             random_percentage=100 if first_readable else 0,
                                              execute=True, layout_confirmed=True, receipt_dir=Path(folder),
                                              sleep=lambda _: None)
                     self.assertTrue(result["click_sent"])
                     self.assertEqual(result["decision"]["origin"], "random_unreadable")
-                    self.assertEqual(session.capture.call_count, 4)
+                    self.assertEqual(session.capture.call_count, 2)
                     choose.assert_called_once()
                     session.click.assert_called_once()
                     provider.answer.assert_not_called()
@@ -367,7 +370,7 @@ class PopupQuestionIconTests(unittest.TestCase):
                 store = QuizStore(":memory:")
                 try:
                     with self.assertRaises(ReadError):
-                        answer_once(reader, session, store, provider=provider, execute=True,
+                        answer_once(reader, session, store, provider=provider, execute=True, random_percentage=100,
                                     layout_confirmed=True, sleep=lambda _: None)
                     session.click.assert_not_called()
                     provider.answer.assert_not_called()

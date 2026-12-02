@@ -27,6 +27,8 @@ TASK_INTERVAL_MIN_SECONDS = 10
 DEFAULT_TASK_INTERVAL_MAX_SECONDS = 180
 REWARD_INTERVAL_SECONDS = (8, 15)
 DALI_PRIORITY_MAX_PENDING = 3
+DIG_RESULT_INFO = (245, 165, 350, 40)
+DIG_RESULT_CONFIRM = (355, 370, 125, 35)
 
 
 def compact(text):
@@ -85,6 +87,11 @@ class DailyView:
     def dig_popup(self):
         text = self.text((230, 130, 375, 60))
         return "宝图任务已完成" in text and "是否开始挖宝" in text
+
+    @property
+    def dig_result_popup(self):
+        text = self.text(DIG_RESULT_INFO)
+        return bool(re.search(r"本次挖宝使用了\d+张藏宝图", text)) and "寻得宝物如下" in text
 
     @property
     def broom_guide(self):
@@ -342,6 +349,26 @@ class DailyRunner:
             self.sleep(min(self.options.poll_seconds, max(0, deadline - time.monotonic())))
         raise DailyTimeout(message)
 
+    def dismiss_dig_result(self, view):
+        self.check_stop()
+        self._check_tap_view(view)
+        if not view.dig_result_popup or view.text(DIG_RESULT_CONFIRM) != "确定":
+            raise QuizError("未确认挖宝结果弹窗及「确定」按钮，未点击。")
+        summary = view.text(DIG_RESULT_INFO)
+        self.sleep(random.uniform(*INPUT_PAUSE_SECONDS))
+        self.check_stop()
+        current = self.read()
+        self._check_tap_view(current)
+        if (current.width, current.height) != (view.width, view.height):
+            raise QuizError("画面分辨率已变化，未关闭挖宝结果弹窗。")
+        if not current.dig_result_popup or current.text(DIG_RESULT_INFO) != summary:
+            return current
+        if current.text(DIG_RESULT_CONFIRM) != "确定":
+            raise QuizError("挖宝结果的「确定」按钮无法确认，未点击。")
+        self.emit("检测到挖宝完成结果，点击「确定」后继续日常任务。")
+        self.tap(current, DIG_RESULT_CONFIRM, urgent=True)
+        return self.until(lambda v: not v.dig_result_popup, "挖宝结果弹窗尚未关闭，未重复点击。", 10)
+
     def open_list(self):
         view = self.read()
         if view.dig_popup:
@@ -350,6 +377,9 @@ class DailyRunner:
         attempts = {"活动": 0, "扫帚": 0}
         while True:
             self.check_stop()
+            if view.dig_result_popup:
+                view = self.dismiss_dig_result(view)
+                continue
             if view.broom_guide:
                 self.emit("检测到金扫帚引导，点击关闭后继续日常任务。")
                 self.tap(view, (400, 420, 20, 10))
@@ -381,7 +411,8 @@ class DailyRunner:
             # shortcut: activity/broom/close icons use this 16:9 layout; recalibrate if the UI moves.
             self.tap(view, box)
             try:
-                view = self.until(lambda v: v.broom_guide or v.sweep_panel or (stage == "活动" and v.activity_panel),
+                view = self.until(lambda v: v.dig_result_popup or v.broom_guide or v.sweep_panel
+                                  or (stage == "活动" and v.activity_panel),
                                   f"{stage}入口尚未打开。", 5)
             except DailyTimeout:
                 view = self.read()
@@ -393,7 +424,7 @@ class DailyRunner:
         previous = None
         last_error = "任务状态仍在变化。"
         while True:
-            if view.broom_guide:
+            if view.broom_guide or view.dig_result_popup:
                 view = self.open_list()
                 previous = None
             try:
@@ -471,7 +502,7 @@ class DailyRunner:
                 terminal = view.text((60, 320, 650, 80)) if view.tracking() is None else ""
                 positive = "明天再来" in terminal and ("已完成" in terminal or "任务已完成" in terminal)
                 hints = hints + 1 if positive else 0
-                if hints >= 2 or (name == "宝图任务" and view.dig_popup):
+                if hints >= 2 or (name == "宝图任务" and (view.dig_popup or view.dig_result_popup)):
                     self.emit(f"检测到{name}完成提示，提前核对列表次数。")
                     break
             if time.monotonic() >= next_notice:

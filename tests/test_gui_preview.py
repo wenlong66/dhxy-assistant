@@ -59,7 +59,7 @@ class GuiPreviewTests(unittest.TestCase):
         self.assertLess(kinds.index("preview"), kinds.index("done"))
 
     def test_operation_frames_reset_idle_refresh_without_extra_capture(self):
-        for command in ("answer", "guard", "auto_answer", "auto_daily", "auto_ring"):
+        for command in ("answer", "guard", "auto_answer", "auto_daily", "auto_ring", "auto_exam"):
             with self.subTest(command=command):
                 self.setUp()
                 def operation(**kwargs):
@@ -67,7 +67,7 @@ class GuiPreviewTests(unittest.TestCase):
                     frame = self.session.capture()
                     if command == "auto_answer":
                         kwargs["on_result"]({"click_sent": True})
-                    elif command in ("auto_daily", "auto_ring"):
+                    elif command in ("auto_daily", "auto_ring", "auto_exam"):
                         kwargs["on_result"]({"message": "progress", "frame": frame})
                     self.assertEqual(len(self.previews()), 3)
                     return {}
@@ -90,6 +90,22 @@ class GuiPreviewTests(unittest.TestCase):
         self.assertEqual(self.session.capture.call_count, 2)
         self.assertEqual(len(self.previews()), 1)
 
+    def test_task_stop_suppresses_inflight_frames_then_resumes_idle_preview(self):
+        def auto_answer(**kwargs):
+            self.worker.busy = True
+            self.worker.stop()
+            self.assertTrue(kwargs["should_stop"]())
+            self.session.capture()
+            self.assertEqual(len(self.previews()), 1)
+            return {"reason": "stopped"}
+        self.backend.auto_answer = auto_answer
+        self.run_worker((100, "connect"), (105, "auto_answer"), (109.9, None),
+                        (110, None), (110, "exit"))
+        self.assertEqual(self.session.capture.call_count, 3)
+        self.assertEqual(len(self.previews()), 2)
+        self.assertTrue(self.worker.preview_enabled)
+        self.assertFalse(self.worker.cancelled.is_set())
+
     def test_preview_encoding_failure_does_not_fail_operation(self):
         import gui_app
         self.backend.answer = lambda **kwargs: self.session.capture()
@@ -108,10 +124,10 @@ class GuiPreviewTests(unittest.TestCase):
         self.messages.emit.assert_any_call("done", ("connect", {"address": "offline-device"}))
         self.session.capture.assert_called_once_with()
 
-    def test_stop_during_connect_does_not_take_first_screenshot(self):
+    def test_disconnect_during_connect_does_not_take_first_screenshot(self):
         def connect():
             result = self.connect()
-            self.worker.stop()
+            self.worker.disconnect()
             return result
         self.backend.connect.side_effect = connect
         self.run_worker((100, "connect"), (120, None), (120, "exit"))

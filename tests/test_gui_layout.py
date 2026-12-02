@@ -38,7 +38,7 @@ class GuiLayoutTests(unittest.TestCase):
             self.assertTrue(worker.submit("auto_daily", selected=["师门任务"]))
             self.assertTrue(started.wait(2))
             self.assertFalse(worker.submit("answer"))
-            worker.stop()
+            worker.disconnect()
             release.set()
             self.assertTrue(disconnected.wait(2))
         finally:
@@ -80,7 +80,7 @@ class GuiLayoutTests(unittest.TestCase):
             self.assertTrue(worker.submit("auto_answer", random_answer=True))
             self.assertTrue(started.wait(2))
             self.assertFalse(worker.submit("answer"))
-            worker.stop()
+            worker.disconnect()
             release.set()
             self.assertTrue(disconnected.wait(2))
         finally:
@@ -102,7 +102,7 @@ class GuiLayoutTests(unittest.TestCase):
         )
 
         def check_layout(app):
-            window = next(w for w in app.topLevelWidgets() if isinstance(w, gui_app.MainWindow))
+            window = next(w for w in app.topLevelWidgets() if isinstance(w, gui_app.MainWindow) and w.isVisible())
             try:
                 self.assertEqual(window.random_percentage.value(), 100)
                 self.assertFalse(window.ai_enabled.isChecked())
@@ -174,6 +174,11 @@ class GuiLayoutTests(unittest.TestCase):
                     window.start_ring()
                 self.assertEqual(run.call_args.args[0], "auto_ring")
                 self.assertEqual(run.call_args.kwargs["random_percentage"], 100)
+                with patch.object(window, "run_command") as exam_run:
+                    window.start_exam()
+                self.assertEqual(exam_run.call_args.args[0], "auto_exam")
+                self.assertEqual(exam_run.call_args.kwargs["random_percentage"], 100)
+                self.assertFalse(exam_run.call_args.kwargs["use_ai"])
                 window.dali_check.setChecked(True)
                 window.connected = True
                 window.current_busy = True
@@ -183,6 +188,7 @@ class GuiLayoutTests(unittest.TestCase):
                 self.assertFalse(window.random_percentage.isEnabled())
                 self.assertFalse(window.daily_start_btn.isEnabled())
                 self.assertFalse(window.ring_start_btn.isEnabled())
+                self.assertFalse(window.exam_start_btn.isEnabled())
                 self.assertFalse(window.daily_inspect_btn.isEnabled())
                 self.assertFalse(window.daily_interval_max.isEnabled())
                 self.assertTrue(all(not check.isEnabled() for check in window.daily_checks.values()))
@@ -285,7 +291,8 @@ class GuiLayoutTests(unittest.TestCase):
         settings = dict.fromkeys(("adb_path", "address", "account_scope", "layout"), "")
         with patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen"}), \
                 patch.object(gui_app, "local_settings", return_value=settings), \
-                patch.object(QApplication, "exec", check_layout):
+                patch.object(QApplication, "exec", check_layout), \
+                patch.object(gui_app, "QApplication", return_value=QApplication.instance() or QApplication([])):
             self.assertEqual(gui_app.main(), 0)
 
 

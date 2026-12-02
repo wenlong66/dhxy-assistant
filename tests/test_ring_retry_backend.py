@@ -85,6 +85,7 @@ class RingRetryBackendTests(unittest.TestCase):
     def test_unreadable_question_can_retry_after_confirmed_failure_without_learning(self):
         from test_popup_question_icon import FIELDS, source as unreadable_source
         source, session = unreadable_source({**FIELDS, "question": []}, unified=True)
+        session.capture = MagicMock(wraps=session.capture)
         backend = gui_backend.DeviceBackend()
         backend.session = session
         session.execute = False
@@ -99,8 +100,10 @@ class RingRetryBackendTests(unittest.TestCase):
                 def run():
                     answer = runner.call_args.kwargs["answer_quiz"]
                     first = answer()
+                    self.assertEqual(session.capture.call_count, 2)
                     runner.call_args.kwargs["on_quiz_retry"]()
                     second = answer()
+                    self.assertEqual(session.capture.call_count, 4)
                     self.assertNotEqual(first["decision"]["attempt_id"], second["decision"]["attempt_id"])
                     with self.assertRaises(QuizError):
                         answer()
@@ -114,6 +117,51 @@ class RingRetryBackendTests(unittest.TestCase):
                 self.assertEqual(store.db.execute("SELECT COUNT(*) FROM answers").fetchone()[0], 0)
                 self.assertEqual([row[0] for row in store.db.execute(
                     "SELECT outcome FROM attempts WHERE submitted_at IS NOT NULL ORDER BY rowid")], ["unknown", "pending"])
+            finally:
+                store.close()
+
+    def test_previous_game_day_pending_does_not_block_new_popup_submission(self):
+        from dataclasses import replace
+        from datetime import datetime
+        from test_popup_question_icon import source as image_source
+        with tempfile.TemporaryDirectory() as folder, patch("quiz_core.datetime", wraps=datetime) as clock:
+            database = Path(folder) / "quiz.sqlite3"
+            clock.now.return_value = datetime.fromisoformat("2026-11-26T07:22:43+00:00")
+            old_reader, _ = image_source(unified=True)
+            old_question = replace(old_reader.read().question, is_readable=False)
+            store = QuizStore(database)
+            try:
+                old = store.resolve(old_question, random_percentage=100)
+                self.assertTrue(store.claim_submission(old, old_question))
+            finally:
+                store.close()
+            clock.now.return_value = datetime.fromisoformat("2026-11-27T09:18:54+00:00")
+            reader, session = image_source(unified=True)
+            backend = gui_backend.DeviceBackend()
+            backend.session = session
+            session.execute = False
+            backend.cfg = {"runtime_dir": Path(folder), "database": database,
+                           "account_scope": "offline-account", "layout": gui_backend.ROOT / "config/dali.layout.json"}
+            actual_answer_once = gui_backend.answer_once
+            with patch.object(gui_backend, "RingRunner") as runner, \
+                    patch.object(gui_backend, "UnifiedQuizReader", return_value=reader), \
+                    patch.object(gui_backend, "answer_once", side_effect=lambda *args, **kwargs: actual_answer_once(
+                        *args, **kwargs, sleep=lambda _: None)):
+                def run():
+                    answer = runner.call_args.kwargs["answer_quiz"]
+                    self.assertTrue(answer()["click_sent"])
+                    with self.assertRaises(QuizError):
+                        answer()
+                    return {"reason": "stopped"}
+                runner.return_value.run.side_effect = run
+                self.assertEqual(backend.auto_ring(should_stop=lambda: False, random_percentage=100)["reason"], "stopped")
+            session.click.assert_called_once()
+            self.assertFalse(session.execute)
+            store = QuizStore(database)
+            try:
+                rows = store.db.execute("SELECT qkey,outcome FROM attempts WHERE submitted_at IS NOT NULL ORDER BY rowid").fetchall()
+                self.assertEqual([tuple(row) for row in rows], [(old.question_key, "pending"), (old.question_key, "pending")])
+                self.assertEqual(store.db.execute("SELECT COUNT(*) FROM answers").fetchone()[0], 0)
             finally:
                 store.close()
 

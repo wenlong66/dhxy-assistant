@@ -349,7 +349,7 @@ class ExecutionTests(unittest.TestCase):
         self.assert_click_inside_button("A")
         self.assertEqual(result["outcome"], "awaiting_manual_feedback")
         self.assertEqual(self.store.db.execute("SELECT status FROM answers").fetchone()[0], "candidate")
-        self.assertEqual(self.reader.read.call_count, 4)
+        self.assertEqual(self.reader.read.call_count, 2)
 
     def test_cache_reused_without_second_api_call(self):
         self.run_answer()
@@ -365,7 +365,7 @@ class ExecutionTests(unittest.TestCase):
     def test_changed_question_after_ai_is_blocked(self):
         first = observation()
         data = fields(); data["question"] = [TextBlock("第2/10题：不同的问题？", .99, (0, 0, 90, 20))]
-        self.reader.read.side_effect = [first, first, observation(data=data)]
+        self.reader.read.side_effect = [first, observation(data=data)]
         with self.assertRaises(QuizError): self.run_answer(execute=True, layout_confirmed=True, allow_trial=True)
         self.session.click.assert_not_called()
 
@@ -376,14 +376,13 @@ class ExecutionTests(unittest.TestCase):
 
         def sleep(seconds):
             pauses.append(seconds)
-            if self.reader.read.call_count == 3:
+            if self.reader.read.call_count == 1:
                 self.reader.read.side_effect = lambda: observation(data=data)
 
         with patch("quiz_vision.random.uniform", return_value=0.30), self.assertRaisesRegex(QuizError, "changed"):
             self.run_answer(execute=True, layout_confirmed=True, allow_trial=True, sleep=sleep)
-        self.assertEqual(pauses[0], .25)
-        self.assertAlmostEqual(sum(pauses[1:]), .30)
-        self.assertTrue(all(pause <= .1 for pause in pauses[1:]))
+        self.assertAlmostEqual(sum(pauses), .30)
+        self.assertTrue(all(pause <= .1 for pause in pauses))
         self.session.click.assert_not_called()
 
     def test_stop_during_submit_pause_does_not_claim_or_click(self):
@@ -391,7 +390,7 @@ class ExecutionTests(unittest.TestCase):
 
         def sleep(_):
             nonlocal stopped
-            stopped = self.reader.read.call_count == 3
+            stopped = self.reader.read.call_count == 1
 
         with self.assertRaisesRegex(QuizError, "cancelled"):
             self.run_answer(execute=True, layout_confirmed=True, allow_trial=True,
@@ -402,15 +401,33 @@ class ExecutionTests(unittest.TestCase):
     def test_changed_order_after_ai_is_blocked(self):
         first = observation(); data = fields()
         data["option_A"], data["option_B"] = data["option_B"], data["option_A"]
-        self.reader.read.side_effect = [first, first, observation(data=data)]
+        self.reader.read.side_effect = [first, observation(data=data)]
         with self.assertRaises(QuizError): self.run_answer(execute=True, layout_confirmed=True, allow_trial=True)
         self.session.click.assert_not_called()
 
-    def test_unstable_initial_frames_do_not_call_ai(self):
+    def test_final_layout_change_does_not_click(self):
         first = observation(); second = replace(first, size=(1280, 720))
         self.reader.read.side_effect = [first, second]
-        with self.assertRaises(QuizError): self.run_answer()
+        with self.assertRaises(QuizError):
+            self.run_answer(execute=True, layout_confirmed=True, random_percentage=100)
+        self.session.click.assert_not_called()
         self.assertEqual(self.provider.calls, 0)
+
+    def test_reused_initial_observation_reads_only_the_final_frame(self):
+        first = observation()
+        result = self.run_answer(execute=True, layout_confirmed=True, random_percentage=100,
+                                 initial_observation=first, expected_view_token=first.question.view_token)
+        self.assertTrue(result["click_sent"])
+        self.reader.read.assert_called_once()
+        self.session.click.assert_called_once()
+
+    def test_stale_initial_observation_does_not_call_ai_or_click(self):
+        first = replace(observation(), captured_at=time.monotonic() - 60)
+        with self.assertRaisesRegex(ReadError, "stale"):
+            self.run_answer(execute=True, layout_confirmed=True, allow_trial=True, initial_observation=first)
+        self.reader.read.assert_not_called()
+        self.assertEqual(self.provider.calls, 0)
+        self.session.click.assert_not_called()
 
     def test_click_failure_records_unknown(self):
         self.session.click.side_effect = QuizError("driver failure")

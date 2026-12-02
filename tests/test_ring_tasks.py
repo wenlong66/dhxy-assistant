@@ -1,4 +1,5 @@
 """Synthetic calibrated screen replays; never connect, purchase or call AI."""
+import itertools
 import tempfile
 import time
 import unittest
@@ -283,6 +284,47 @@ class RingRunnerTests(unittest.TestCase):
             self.runner.select_daily_tracker(events_screen())
         self.session.click.assert_not_called()
 
+    def test_daily_tab_retries_once_using_fresh_relocated_target(self):
+        current = events_screen()
+        relocated = DailyView(current.frame, [TextBlock(b.text, b.score, (700, 85, 24, 14))
+                                              if b.text == "日常" else b for b in current.blocks])
+        with patch.object(self.runner, "read", side_effect=[events_screen(), events_screen(), relocated, screen()]), \
+                patch("ring_tasks.random.uniform", side_effect=(.3, 1.0)) as delay:
+            returned = self.runner.select_daily_tracker(events_screen())
+        self.assertTrue(daily_tracker_selected(returned))
+        self.assertEqual(delay.call_args_list, [unittest.mock.call(.3, 1.0)] * 2)
+        assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list],
+                               (695, 82, 30, 18), (700, 85, 24, 14))
+
+    def test_daily_tab_retry_cancels_when_selected_or_task_page_appears(self):
+        for during_pause, kind in itertools.product((False, True), ("world", "quiz", "monster", "failure")):
+            with self.subTest(during_pause=during_pause, page=kind):
+                fresh = screen(kind)
+                frames = [events_screen(), events_screen(), fresh] if during_pause else [events_screen(), fresh]
+                self.session.click.reset_mock()
+                with patch.object(self.runner, "read", side_effect=frames):
+                    self.assertIs(self.runner.select_daily_tracker(events_screen()), fresh)
+                self.session.click.assert_called_once()
+
+    def test_daily_tab_retry_stop_during_wait_prevents_second_click(self):
+        self.runner.read = lambda: events_screen()
+        self.runner.sleep = lambda _: setattr(self.runner, "should_stop", lambda: self.session.click.called)
+        with self.assertRaises(DailyStopped):
+            self.runner.select_daily_tracker(events_screen())
+        self.session.click.assert_called_once()
+
+    def test_daily_tab_retry_rejects_unclear_stale_or_resized_target(self):
+        current = events_screen()
+        stale = DailyView(current.frame, current.blocks, self.now - 11)
+        ambiguous = DailyView(np.zeros_like(current.frame), current.blocks)
+        for fresh in (stale, ambiguous, events_screen(scale=2)):
+            with self.subTest(size=(fresh.width, fresh.height), captured_at=fresh.captured_at):
+                self.session.click.reset_mock()
+                with patch.object(self.runner, "read", side_effect=[events_screen(), events_screen(), fresh]):
+                    with self.assertRaises(QuizError):
+                        self.runner.select_daily_tracker(events_screen())
+                self.session.click.assert_called_once()
+
     def test_ambiguous_tab_or_switch_timeout_never_clicks_other_task(self):
         ambiguous = screen()
         ambiguous.frame = np.zeros_like(ambiguous.frame)
@@ -290,9 +332,10 @@ class RingRunnerTests(unittest.TestCase):
             self.runner.select_daily_tracker(ambiguous)
         self.session.click.assert_not_called()
         self.runner.read = lambda: events_screen()
-        with self.assertRaisesRegex(QuizError, "未重复点击"):
+        with self.assertRaisesRegex(QuizError, "重试后仍未选中"):
             self.runner.select_daily_tracker(events_screen())
-        self.session.click.assert_called_once()
+        assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list],
+                               (695, 82, 30, 18), (695, 82, 30, 18))
 
     def test_first_ring_click_relocates_after_pause(self):
         initial = screen(scale=2)
@@ -670,24 +713,87 @@ class RingRunnerTests(unittest.TestCase):
         self.session.click.assert_not_called()
 
     def test_failed_quiz_closes_dialog_once_and_answers_again(self):
-        self.feed("quiz", "failure", "failure", "quiz", "battle")
+        self.feed("quiz", "failure", "world", "world", "quiz", "battle")
         self.runner.answer_quiz = MagicMock(return_value={"click_sent": True})
         self.runner.on_quiz_retry = MagicMock()
         self.assertEqual(self.runner.run()["reason"], "needs_attention")
         self.assertEqual(self.runner.answer_quiz.call_count, 2)
         self.runner.on_quiz_retry.assert_called_once_with()
-        assert_clicks_in_boxes(self, [self.session.click.call_args.args], (260, 395, 290, 55))
-
-    def test_failure_returns_to_world_resumes_task_once_before_next_quiz(self):
-        self.feed("quiz", "failure", "failure", "world", "world", "world", "quiz", "battle")
-        self.runner.answer_quiz = MagicMock(return_value={"click_sent": True})
-        self.runner.run()
-        self.assertEqual(self.runner.answer_quiz.call_count, 2)
         assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list],
                                (260, 395, 290, 55), (680, 246, 145, 18))
 
+    def test_failure_returns_to_world_resumes_task_once_before_next_quiz(self):
+        self.feed("quiz", "failure", "failure", "world", "world", "world", "quiz", "battle")
+        answered_at = []
+        def answer():
+            if answered_at:
+                self.assertEqual(self.session.click.call_count, 2)
+            answered_at.append(self.now)
+            return {"click_sent": True}
+        self.runner.answer_quiz = MagicMock(side_effect=answer)
+        with patch("ring_tasks.random.uniform", return_value=.5):
+            self.runner.run()
+        self.assertEqual(self.runner.answer_quiz.call_count, 2)
+        self.assertLess(answered_at[1] - answered_at[0], 3)
+        assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list],
+                               (260, 395, 290, 55), (680, 246, 145, 18))
+
+    def test_retry_fast_polling_expires_and_does_not_repeat_resume_click(self):
+        self.feed("failure", "failure", "world", "world")
+        started = self.now
+        waits = []
+        original_sleep = self.runner.sleep
+        def sleep(seconds):
+            waits.append((self.now - started, seconds))
+            original_sleep(seconds)
+        self.runner.sleep = sleep
+        with patch("ring_tasks.random.uniform", return_value=.5):
+            self.assertEqual(self.runner.run()["reason"], "needs_attention")
+        self.assertTrue(any(seconds == self.runner.options.poll_seconds for _, seconds in waits))
+        slow_at = next(at for at, seconds in waits if seconds == self.runner.options.probe_seconds)
+        self.assertGreaterEqual(slow_at, 10)
+        self.assertLess(slow_at, 12)
+        self.assertEqual(self.session.click.call_count, 2)
+
+    def test_retry_fast_polling_returns_to_normal_when_pathfinding_starts(self):
+        self.feed("failure", "failure", "world", "world")
+        original_read = self.runner.read
+        def read():
+            current = original_read()
+            if self.session.click.call_count >= 2:
+                return DailyView(current.frame, [*current.blocks,
+                                 TextBlock("自动寻路", .99, (300, 360, 80, 20))])
+            return current
+        self.runner.read = read
+        started = self.now
+        waits = []
+        original_sleep = self.runner.sleep
+        def sleep(seconds):
+            waits.append((self.now - started, seconds))
+            original_sleep(seconds)
+        self.runner.sleep = sleep
+        with patch("ring_tasks.random.uniform", return_value=.5):
+            self.assertEqual(self.runner.run()["reason"], "needs_attention")
+        slow_at = next(at for at, seconds in waits if seconds == self.runner.options.probe_seconds)
+        self.assertLess(slow_at, 3)
+        self.assertEqual(self.session.click.call_count, 2)
+
+    def test_stop_during_retry_fast_polling_does_not_answer_or_resume_again(self):
+        self.feed("failure", "failure", "world", "world")
+        original_sleep = self.runner.sleep
+        def sleep(seconds):
+            original_sleep(seconds)
+            if seconds == self.runner.options.poll_seconds and self.session.click.call_count == 2:
+                self.runner.should_stop = lambda: True
+        self.runner.sleep = sleep
+        self.runner.answer_quiz = MagicMock()
+        with patch("ring_tasks.random.uniform", return_value=.5):
+            self.assertEqual(self.runner.run()["reason"], "stopped")
+        self.assertEqual(self.session.click.call_count, 2)
+        self.runner.answer_quiz.assert_not_called()
+
     def test_failure_dialog_at_start_is_closed_before_answering_or_opening_activity(self):
-        self.feed("failure", "failure", "quiz", "battle")
+        self.feed("failure", "world", "world", "quiz", "battle")
         self.runner.answer_quiz = MagicMock(return_value={"click_sent": True})
         self.runner.on_quiz_retry = MagicMock()
         with patch.object(self.runner, "open_ring") as activity:
@@ -695,22 +801,26 @@ class RingRunnerTests(unittest.TestCase):
         activity.assert_not_called()
         self.runner.answer_quiz.assert_called_once()
         self.runner.on_quiz_retry.assert_called_once()
-        self.session.click.assert_called_once()
+        self.assertEqual(self.session.click.call_count, 2)
 
-    def test_failure_dismissal_rechecks_same_dialog_and_keeps_stop_protection(self):
-        for kind in ("quiz", "world", "wrong_npc"):
+    def test_failure_dismissal_waits_for_world_without_reclicking_or_rearming_early(self):
+        for kind in ("quiz", "wrong_npc", "battle"):
             with self.subTest(kind=kind):
+                self.session.click.reset_mock()
+                self.runner.on_quiz_retry = MagicMock()
                 self.feed(kind)
-                view = self.runner.dismiss_quiz_failure(screen("failure"))
-                self.assertIsNotNone(view)
-        self.session.click.assert_not_called()
-        self.runner.sleep = lambda _: setattr(self.runner, "should_stop", lambda: True)
+                with self.assertRaisesRegex(QuizError, "未返回主界面"):
+                    self.runner.dismiss_quiz_failure(screen("failure"))
+                self.session.click.assert_called_once()
+                self.runner.on_quiz_retry.assert_not_called()
+        self.session.click.reset_mock()
+        self.runner.should_stop = lambda: True
         with self.assertRaises(DailyStopped):
             self.runner.dismiss_quiz_failure(screen("failure"))
         self.session.click.assert_not_called()
 
-    def test_failure_dismissal_ignores_speech_change_during_pause(self):
-        self.feed("other_dialog", "quiz")
+    def test_failure_dismissal_ignores_speech_changes_while_waiting_for_close(self):
+        self.feed("other_dialog", "world")
         self.runner.on_quiz_retry = MagicMock()
         self.runner.dismiss_quiz_failure(screen("failure"))
         self.session.click.assert_called_once()
@@ -724,18 +834,34 @@ class RingRunnerTests(unittest.TestCase):
         self.session.click.assert_called_once()
         self.runner.on_quiz_retry.assert_not_called()
 
-    def test_failure_dismissal_has_variable_stoppable_pause_and_random_interior_points(self):
-        points, pauses = [], []
-        for _ in range(12):
-            self.feed("failure", "quiz")
-            def sleep(seconds):
-                pauses.append(seconds)
-                self.now += seconds
-            self.runner.sleep = sleep
+    def test_failure_recovery_does_not_click_a_lower_ring_item(self):
+        self.feed("failure", "world_other")
+        self.runner.answer_quiz = MagicMock()
+        self.assertEqual(self.runner.run()["reason"], "needs_attention")
+        self.session.click.assert_called_once()
+        self.runner.answer_quiz.assert_not_called()
+
+    def test_stop_after_dismiss_click_does_not_rearm_or_resume(self):
+        self.runner.should_stop = lambda: self.session.click.called
+        self.runner.on_quiz_retry = MagicMock()
+        with self.assertRaises(DailyStopped):
             self.runner.dismiss_quiz_failure(screen("failure"))
+        self.session.click.assert_called_once()
+        self.runner.on_quiz_retry.assert_not_called()
+
+    def test_failure_dismissal_clicks_before_any_wait_or_recapture(self):
+        points = []
+        for _ in range(12):
+            self.session.click.reset_mock()
+            def read():
+                self.session.click.assert_called_once()
+                return screen("world")
+            self.runner.read = MagicMock(side_effect=read)
+            self.runner.sleep = MagicMock()
+            self.runner.dismiss_quiz_failure(screen("failure"))
+            self.runner.read.assert_called_once()
+            self.runner.sleep.assert_not_called()
             points.append(self.session.click.call_args.args)
-        self.assertTrue(all(.3 <= pause <= 1 for pause in pauses))
-        self.assertGreater(len(set(pauses)), 1)
         self.assertGreater(len(set(points)), 1)
         assert_clicks_in_boxes(self, points, *[(260, 395, 290, 55)] * 12)
 
@@ -745,14 +871,14 @@ class RingRunnerTests(unittest.TestCase):
         self.assertFalse(clicked)
         self.session.click.assert_not_called()
 
-    def test_failed_quiz_dismissal_rejects_stale_image_and_resolution_change(self):
-        self.feed("failure")
+    def test_failed_quiz_dismissal_rejects_stale_or_already_clicked_image(self):
         stale = screen("failure")
         stale.captured_at = self.now - 11
-        with self.assertRaises(QuizError):
-            self.runner.dismiss_quiz_failure(stale)
-        with patch.object(self.runner, "read", return_value=screen("failure", scale=2)), self.assertRaises(QuizError):
-            self.runner.dismiss_quiz_failure(screen("failure"))
+        used = screen("failure")
+        used._click_used = True
+        for current in (stale, used):
+            with self.subTest(view=current), self.assertRaises(QuizError):
+                self.runner.dismiss_quiz_failure(current)
         self.session.click.assert_not_called()
 
     def test_no_answer_pauses_without_tracker_or_choice_click(self):

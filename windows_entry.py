@@ -22,6 +22,7 @@ def self_test(report_path):
         verify_models(cfg["resource_dir"] / "model/ocr")
         Layout.load(cfg["layout"])
         Layout.load(ROOT / "config/ring.layout.json")
+        Layout.load(ROOT / "config/exam.layout.json")
         api = load_maa()
         # Keep smoke-check logs and databases out of the shipped data directory.
         with tempfile.TemporaryDirectory(prefix="portable-check-", dir=ROOT) as tmp:

@@ -278,7 +278,7 @@ class BackendSessionTests(unittest.TestCase):
         def read():
             nonlocal reads
             reads += 1
-            if reads == 4:
+            if reads == 2:
                 raise ReadError("temporary unreadable frame after AI returned")
             return frame
         provider = MagicMock()
@@ -292,6 +292,7 @@ class BackendSessionTests(unittest.TestCase):
             result = self.backend.auto_answer(random_answer=False, use_ai=True, allow_trial=True,
                                               model="test-model", should_stop=lambda: False)
         self.assertEqual(result["submitted"], 1)
+        self.assertEqual(reads, 4)
         self.assertEqual(provider.answer.call_count, 1)
         self.assertEqual(self.backend.session.click_count, 1)
         self.assertFalse(self.backend.session.execute)

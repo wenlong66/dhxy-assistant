@@ -510,6 +510,33 @@ class StoreTests(unittest.TestCase):
         self.assertTrue(self.store.claim_submission(a, q()))
         b = self.store.resolve(q(instance="next"), self.ai, allow_trial=True)
         self.assertFalse(self.store.claim_submission(b, q(instance="next")))
+    def test_pending_submission_only_blocks_current_or_future_game_days(self):
+        cases = (("2026-11-26T20:59:59+00:00", "2026-11-26T21:00:01+00:00", True),
+                 ("2026-11-26T23:59:59+00:00", "2026-11-27T00:00:01+00:00", False),
+                 ("2026-11-27T12:00:00+00:00", "2026-11-27T12:01:00+00:00", False),
+                 ("2026-11-28T12:00:00+00:00", "2026-11-27T12:00:00+00:00", False))
+        for old_time, new_time, allowed in cases:
+            with self.subTest(old_time=old_time, new_time=new_time):
+                store = QuizStore(":memory:")
+                try:
+                    old_question = q(instance="previous-game-day")
+                    current_question = q(instance="new-game-day")
+                    with patch("quiz_core.datetime", wraps=datetime) as clock:
+                        clock.now.return_value = datetime.fromisoformat(old_time)
+                        old = store.resolve(old_question, random_percentage=100)
+                        self.assertTrue(store.claim_submission(old, old_question))
+                        clock.now.return_value = datetime.fromisoformat(new_time)
+                        current = store.resolve(current_question, random_percentage=100)
+                        self.assertEqual(store.claim_submission(current, current_question), allowed)
+                        self.assertFalse(store.claim_submission(old, old_question))
+                        self.assertFalse(store.claim_submission(current, current_question))
+                    saved = store.db.execute("SELECT outcome,submitted_at FROM attempts WHERE id=?",
+                                             (old.attempt_id,)).fetchone()
+                    self.assertEqual(tuple(saved), ("pending", old_time))
+                    self.assertEqual(store.db.execute("SELECT COUNT(*) FROM answers").fetchone()[0], 0)
+                finally:
+                    store.close()
+
     def test_expired_decision_not_claimed(self):
         a = self.store.resolve(q(), self.ai, allow_trial=True)
         self.assertFalse(self.store.claim_submission(a, q(), max_age_seconds=-1))

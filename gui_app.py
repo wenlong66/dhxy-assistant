@@ -71,7 +71,15 @@ class DeviceWorker:
         self.preview_enabled = True
 
     def stop(self):
-        """Fail closed: no future answer click; disconnection follows the active job."""
+        """Cancel the active job without releasing the device or pausing preview."""
+        with self._lock:
+            if not self.busy or self.stop_requested:
+                return
+            self.cancelled.set()
+        self.bridge.message.emit("stop_requested", None)
+
+    def disconnect(self):
+        """Cancel input first, then release the device after the active job returns."""
         with self._lock:
             if self.stop_requested:
                 return
@@ -170,14 +178,14 @@ class DeviceWorker:
                             on_result=auto_progress, **args)
                     elif command == "inspect_daily":
                         result = backend.inspect_daily()
-                    elif command in ("auto_daily", "auto_ring"):
+                    elif command in ("auto_daily", "auto_ring", "auto_exam"):
                         def daily_progress(progress):
                             # Reuse the runner's fresh frame rather than acquiring another.
                             frame = progress.get("frame")
                             self.bridge.message.emit("daily_progress", {k: v for k, v in progress.items() if k != "frame"})
                             if frame is not None:
                                 publish_frame(frame)
-                        operation = backend.auto_daily if command == "auto_daily" else backend.auto_ring
+                        operation = getattr(backend, command)
                         result = operation(should_stop=self.cancelled.is_set, on_result=daily_progress, **args)
                     elif command == "bank":
                         result = backend.bank(args.get("keyword", ""))
@@ -193,6 +201,8 @@ class DeviceWorker:
                     message = (command, str(exc))
                 finally:
                     with self._lock:
+                        if not self.stop_requested and self.alive.is_set():
+                            self.cancelled.clear()
                         self.busy = False
                 # Publish after clearing busy: the UI can re-enable controls immediately.
                 self.bridge.message.emit(outcome, message)
@@ -220,6 +230,7 @@ class MainWindow(QMainWindow):
         self.bridge.message.connect(self.on_event)
         self.connected = False
         self.current_busy = False
+        self.current_command = None
         self.was_stopped = False
         self.stopping = False
         self.raw_preview: bytes | None = None
@@ -257,10 +268,13 @@ class MainWindow(QMainWindow):
         self.device_combo.setMinimumWidth(340)
         self.device_combo.addItem("尚未扫描设备", None)
         self.scan_btn = make_button("扫描设备", lambda: self.run_command("devices"))
+        self.auto_connect = QCheckBox("自动连接")
+        self.auto_connect.setToolTip("扫描后连接选中或已配置的实例；多个实例无法确定时请手动选择并连接。")
         self.connect_btn = make_button("连接", self.connect_device)
-        self.disconnect_btn = make_button("断开 / 停止", self.stop_device)
+        self.disconnect_btn = make_button("断开", self.stop_device)
         devices.addWidget(self.device_combo, stretch=1)
         devices.addWidget(self.scan_btn)
+        devices.addWidget(self.auto_connect)
         devices.addWidget(self.connect_btn)
         devices.addWidget(self.disconnect_btn)
         main.addWidget(device_group)
@@ -330,7 +344,12 @@ class MainWindow(QMainWindow):
         task_l.addLayout(daily_controls)
         self.ring_start_btn = make_button("开始200环", self.start_ring)
         self.ring_start_btn.setToolTip("独立执行周月常200环：自动找入口、滑动和续环；答题沿用右侧设置，不操作战斗或未知NPC，不自动购买、交物品。")
-        task_l.addWidget(self.ring_start_btn)
+        self.exam_start_btn = make_button("开始科举乡试", self.start_exam)
+        self.exam_start_btn.setToolTip("独立执行科举乡试，自动领取和确认后快速连续答题；沿用右侧答题设置，等待实际刷题，不重复点旧题，不进入省试。")
+        extra_tasks = QHBoxLayout()
+        extra_tasks.addWidget(self.ring_start_btn)
+        extra_tasks.addWidget(self.exam_start_btn)
+        task_l.addLayout(extra_tasks)
         settings_row.addWidget(tasks, 1)
 
         options = QGroupBox("答题控制")
@@ -405,6 +424,9 @@ class MainWindow(QMainWindow):
         self.preview_label.setWordWrap(True)
         self.preview_label.setObjectName("preview")
         vl.addWidget(self.preview_label, stretch=1)
+        self.stop_btn = make_button("停止", self.stop_task)
+        self.stop_btn.setToolTip("仅停止当前自动执行的任务，保留设备连接和画面预览；已发出的点击无法撤回。")
+        vl.addWidget(self.stop_btn)
         row = QGridLayout()
         self.screenshot_btn = make_button("保存截图和区域框图", lambda: self.run_command("capture"))
         self.inspect_btn = make_button("OCR 识别当前题", lambda: self.run_command("inspect"))
@@ -533,6 +555,15 @@ class MainWindow(QMainWindow):
 
     def stop_device(self):
         self.stopping = True
+        self.worker.disconnect()
+        self.was_stopped = True
+        self.last_inspection_valid = False
+        self.layout_confirmed.setChecked(False)
+        self._refresh_controls()
+
+    def stop_task(self):
+        if not self.stop_btn.isEnabled():
+            return
         self.worker.stop()
         self.was_stopped = True
         self.last_inspection_valid = False
@@ -599,7 +630,7 @@ class MainWindow(QMainWindow):
         mode = f"每题 {100 - params['random_percentage']}% 概率正常答题：先查题库，{fallback}；其余概率直接随机。"
         confirmation = QMessageBox.question(
             self, "开始自动答题", mode + "\n\n将从当前题连续答到本轮最后一题。"
-            "程序会自动识别题目并检查布局；看到可靠正确对勾时收录答案，否则不推测对错。\n点击「断开 / 停止」可中止后续提交。",
+            "程序会自动识别题目并检查布局；看到可靠正确对勾时收录答案，否则不推测对错。\n点击游戏画面下的「停止」可中止后续提交并保留连接；「断开」会释放设备连接。",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No)
         if confirmation == QMessageBox.StandardButton.Yes:
@@ -629,6 +660,14 @@ class MainWindow(QMainWindow):
             return
         self.run_command("auto_ring", **options)
 
+    def start_exam(self):
+        try:
+            options = self.quiz_options()
+        except QuizError as exc:
+            self.log(str(exc))
+            return
+        self.run_command("auto_exam", **options)
+
     def save_feedback(self):
         result = self.outcome_combo.currentData()
         attempt = self.attempt_edit.text().strip()
@@ -647,15 +686,21 @@ class MainWindow(QMainWindow):
             self.log("设备工作线程忙碌，无法启动第二个操作。")
             return
         self.current_busy = True
+        self.current_command = command
         self._refresh_controls()
 
     def _refresh_controls(self):
         busy = self.current_busy or self.worker.busy or self.stopping or self.worker.stop_requested
         self.scan_btn.setEnabled(not busy and not self.connected)
+        self.auto_connect.setEnabled(not busy and not self.connected)
         self.connect_btn.setEnabled(not busy and not self.connected)
         self.disconnect_btn.setEnabled(self.connected or busy)
+        self.stop_btn.setEnabled(
+            busy and self.current_command in ("auto_answer", "auto_daily", "auto_ring", "auto_exam")
+            and not self.stopping and not self.worker.cancelled.is_set())
         for btn in (self.preview_btn, self.execute_btn, self.auto_btn, self.inspect_btn, self.guard_btn,
-                    self.screenshot_btn, self.daily_inspect_btn, self.daily_start_btn, self.ring_start_btn):
+                    self.screenshot_btn, self.daily_inspect_btn, self.daily_start_btn, self.ring_start_btn,
+                    self.exam_start_btn):
             btn.setEnabled(self.connected and not busy)
         for check in self.daily_checks.values():
             check.setEnabled(not busy)
@@ -724,6 +769,7 @@ class MainWindow(QMainWindow):
             self.connected = False
             self.stopping = False
             self.current_busy = False
+            self.current_command = None
             self.last_inspection_valid = False
             self.layout_confirmed.setChecked(False)
             self.log("模拟器已断开。")
@@ -739,6 +785,7 @@ class MainWindow(QMainWindow):
         if kind == "error":
             command, message = payload
             self.current_busy = False
+            self.current_command = None
             self.log(f"{command} 已暂停：{message}")
             self._refresh_controls()
             return
@@ -746,14 +793,20 @@ class MainWindow(QMainWindow):
             return
         command, result = payload
         self.current_busy = False
+        self.current_command = None
         if command == "devices":
+            selected = self.device_combo.currentData()
+            address = selected["address"] if isinstance(selected, dict) else self.addr_edit.text().strip()
             self.device_combo.clear()
             self.device_combo.addItem("手动配置／选择设备", None)
-            for d in result:
+            for index, d in enumerate(result, 1):
                 self.device_combo.addItem(f"{d['name']} · {d['address']}", d)
-            if len(result) == 1:
-                self.device_combo.setCurrentIndex(1)
+                if d["address"] == address or len(result) == 1:
+                    self.device_combo.setCurrentIndex(index)
             self.log(f"扫描完成：检测到 {len(result)} 个 Android 实例。")
+            if (self.auto_connect.isChecked() and isinstance(self.device_combo.currentData(), dict)
+                    and not self.was_stopped and not self.stopping and not self.worker.stop_requested):
+                self.connect_device()
         elif command == "connect":
             self.connected = True
             self.log("已连接 " + result["address"] + "；开始定时只读截图。")
@@ -799,6 +852,10 @@ class MainWindow(QMainWindow):
             self.log(states[result["reason"]])
         elif command == "auto_ring":
             summary = "200环已停止后续操作。" if result["reason"] == "stopped" else result["message"]
+            self._show_result(summary, result)
+            self.log(summary)
+        elif command == "auto_exam":
+            summary = "科举乡试已停止后续操作。" if result["reason"] == "stopped" else result["message"]
             self._show_result(summary, result)
             self.log(summary)
         elif command == "bank":
@@ -847,7 +904,7 @@ class MainWindow(QMainWindow):
     def closeEvent(self, event):
         # Closing a worker in the middle of an ADB command/paid request is unsafe.
         if self.current_busy or self.worker.busy or self.stopping or self.worker.stop_requested:
-            QMessageBox.information(self, "操作尚未结束", "请先点击停止 / 断开，等待当前操作返回后关闭窗口。")
+            QMessageBox.information(self, "操作尚未结束", "请先点击「停止」或「断开」，等待当前操作返回后关闭窗口。")
             event.ignore()
             return
         self.worker.shutdown()

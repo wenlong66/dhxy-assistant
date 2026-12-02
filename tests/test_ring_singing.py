@@ -70,42 +70,53 @@ class SingingQuizTests(unittest.TestCase):
         self.session.click.assert_not_called()
 
     def test_failed_singing_quiz_dismisses_once_and_answers_again(self):
-        self.feed(screen("quiz", count=22), failure(), failure(), screen("quiz", count=22), screen("battle"))
+        self.feed(screen("quiz", count=22), failure(), screen("world", count=22),
+                  screen("world", count=22), screen("quiz", count=22), screen("battle"))
         self.assertEqual(self.runner.run()["reason"], "needs_attention")
         self.assertEqual(self.runner.answer_quiz.call_count, 2)
         self.runner.on_quiz_retry.assert_called_once_with()
         box = tuple(round(v * s) for v, s in zip(QUIZ_FAILURE_DISMISS, (830 / 834, 466 / 470) * 2))
-        assert_clicks_in_boxes(self, [self.session.click.call_args.args], box)
+        assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list],
+                               box, (680, 246, 145, 18))
 
     def test_failed_question_ghost_quiz_dismisses_once_and_answers_again(self):
-        self.feed(screen("quiz", count=34), failure("问题鬼"), failure("问题鬼", speech=""),
-                  screen("quiz", count=34), screen("battle"))
+        self.feed(screen("quiz", count=34), failure("问题鬼"), screen("world", count=34),
+                  screen("world", count=34), screen("quiz", count=34), screen("battle"))
         self.assertEqual(self.runner.run()["reason"], "needs_attention")
         self.assertEqual(self.runner.answer_quiz.call_count, 2)
         self.runner.on_quiz_retry.assert_called_once_with()
-        self.session.click.assert_called_once()
+        self.assertEqual(self.session.click.call_count, 2)
 
     def test_singing_failure_at_start_precedes_activity_entry(self):
-        self.feed(failure(), failure(), screen("quiz", count=22), screen("battle"))
+        self.feed(failure(), screen("world", count=22), screen("world", count=22),
+                  screen("quiz", count=22), screen("battle"))
         with patch.object(self.runner, "open_ring") as activity:
             self.runner.run()
         activity.assert_not_called()
         self.runner.answer_quiz.assert_called_once_with()
         self.runner.on_quiz_retry.assert_called_once_with()
-        self.session.click.assert_called_once()
+        self.assertEqual(self.session.click.call_count, 2)
 
-    def test_changed_npc_or_page_during_pause_does_not_click_or_rearm(self):
-        quiz = DailyView(failure().frame, screen("quiz").blocks)
-        for current in (failure("诗词鬼"), failure("问题鬼"), failure("其他NPC"), quiz):
-            with self.subTest():
-                self.feed(current)
-                self.runner.dismiss_quiz_failure(failure())
-        self.session.click.assert_not_called()
-        self.runner.on_quiz_retry.assert_not_called()
+    def test_npc_identified_once_is_clicked_without_wait_or_recapture(self):
+        for name in ("诗词鬼", "歌王", "问题鬼"):
+            with self.subTest(name=name):
+                self.session.click.reset_mock()
+                self.runner.on_quiz_retry.reset_mock()
+                def read():
+                    self.session.click.assert_called_once()
+                    return screen("world")
+                self.runner.read = MagicMock(side_effect=read)
+                with patch.object(self.runner, "sleep") as wait:
+                    self.runner.dismiss_quiz_failure(failure(name))
+                self.runner.read.assert_called_once()
+                wait.assert_not_called()
+                self.runner.on_quiz_retry.assert_called_once()
 
     def test_stop_or_stale_failure_does_not_click(self):
-        with patch.object(self.runner, "sleep", side_effect=DailyStopped), self.assertRaises(DailyStopped):
+        self.runner.should_stop = lambda: True
+        with self.assertRaises(DailyStopped):
             self.runner.dismiss_quiz_failure(failure())
+        self.runner.should_stop = lambda: False
         current = failure()
         stale = DailyView(current.frame, current.blocks, self.now - 11)
         with self.assertRaisesRegex(QuizError, "过期"):

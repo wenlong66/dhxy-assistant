@@ -18,7 +18,9 @@ from typing import Any, Callable
 
 from maa_adapter import ROOT, MaaSession, load_config, save_image
 from quiz_core import OpenAIProvider, QuizError, QuizStore
-from quiz_vision import DeviceLock, Layout, ReadError, answer_once, read_for_answer, write_json
+from quiz_vision import INPUT_PAUSE_SECONDS, DeviceLock, Layout, ReadError, answer_once, read_for_answer, write_json
+from exam_quiz import ExamQuizReader
+from exam_tasks import ExamRunner
 from daily_tasks import DEFAULT_TASK_INTERVAL_MAX_SECONDS, DailyRunner
 from ring_tasks import RingRunner
 from ring_quiz import UnifiedQuizReader
@@ -211,7 +213,8 @@ class DeviceBackend:
     def answer(self, *, use_ai=False, model="", api_key="", execute=False,
                allow_trial=False, layout_confirmed=False, max_daily_calls=30,
                random_answer=False, should_stop: Callable[[], bool] | None = None,
-               expected_view_token=None, random_percentage=0, reader=None) -> dict:
+               expected_view_token=None, random_percentage=0, reader=None, initial_observation=None,
+               input_pause_seconds=INPUT_PAUSE_SECONDS) -> dict:
         session, cfg = self._need_session()
         percentage = 100 if random_answer else random_percentage
         use_ai = use_ai and percentage != 100
@@ -232,7 +235,8 @@ class DeviceBackend:
                                max_daily_calls=max_daily_calls, random_answer=random_answer,
                                random_percentage=percentage,
                                receipt_dir=cfg["runtime_dir"] / "receipts",
-                               should_stop=should_stop, expected_view_token=expected_view_token)
+                               should_stop=should_stop, expected_view_token=expected_view_token,
+                               initial_observation=initial_observation, input_pause_seconds=input_pause_seconds)
         finally:
             session.execute = False
             store.close()
@@ -260,7 +264,8 @@ class DeviceBackend:
             match = re.match(r"^第\s*(\d+)\s*/\s*(\d+)\s*题", observation.question.stem)
             if match is None:
                 result = self.answer(should_stop=should_stop, reader=reader,
-                                     expected_view_token=observation.question.view_token, **options)
+                                     expected_view_token=observation.question.view_token,
+                                     initial_observation=observation, **options)
                 if not result.get("click_sent"):
                     raise QuizError("当前题没有可提交答案，答题已暂停。")
                 if on_result is not None:
@@ -277,7 +282,8 @@ class DeviceBackend:
                     continue
             try:
                 result = self.answer(should_stop=should_stop, reader=reader,
-                                     expected_view_token=observation.question.view_token, **options)
+                                     expected_view_token=observation.question.view_token,
+                                     initial_observation=observation, **options)
             except ReadError as exc:
                 last_error = str(exc)
                 time.sleep(0.5)
@@ -340,6 +346,7 @@ class DeviceBackend:
         def answer_quiz():
             nonlocal retry_pending
             expected = None
+            observation = None
             try:
                 if retry_pending:
                     if should_stop():
@@ -359,7 +366,8 @@ class DeviceBackend:
                     finally:
                         store.close()
                 result = self.answer(execute=True, layout_confirmed=True, should_stop=should_stop, reader=reader,
-                                     expected_view_token=expected, random_answer=random_answer,
+                                     expected_view_token=expected, initial_observation=observation,
+                                     random_answer=random_answer,
                                      random_percentage=random_percentage, use_ai=use_ai, model=model,
                                      api_key=api_key, allow_trial=allow_trial, max_daily_calls=max_daily_calls)
                 retry_pending = False
@@ -378,6 +386,29 @@ class DeviceBackend:
         try:
             return RingRunner(session, cfg["runtime_dir"], should_stop, on_result,
                               answer_quiz=answer_quiz, on_quiz_retry=confirm_retry).run()
+        finally:
+            session.execute = False
+
+    def auto_exam(self, *, should_stop, on_result=None, use_ai=False, model="", api_key="",
+                  random_answer=False, allow_trial=False, max_daily_calls=30, random_percentage=0) -> dict:
+        session, cfg = self._need_session()
+        reader = ExamQuizReader(session, cfg["account_scope"])
+
+        def answer_quiz(observation):
+            try:
+                return self.answer(execute=True, layout_confirmed=True, should_stop=should_stop, reader=reader,
+                                   expected_view_token=observation.question.view_token,
+                                   initial_observation=observation, input_pause_seconds=(0, 0),
+                                   random_answer=random_answer, random_percentage=random_percentage,
+                                   use_ai=use_ai, model=model, api_key=api_key,
+                                   allow_trial=allow_trial, max_daily_calls=max_daily_calls)
+            finally:
+                session.execute = True
+
+        session.execute = True
+        try:
+            return ExamRunner(session, cfg["runtime_dir"], should_stop, on_result,
+                              quiz_reader=reader, answer_quiz=answer_quiz).run()
         finally:
             session.execute = False
 
