@@ -1,4 +1,5 @@
 {
+  "base_url": "https://api.openai.com/v1",
   "model": "YOUR_MODEL_ID",
   "api_key": "YOUR_API_KEY"
 }

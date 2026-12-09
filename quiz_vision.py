@@ -277,12 +277,22 @@ class QuizReader:
             raise QuestionReadError("OCR 区域 question 包含未识别字符（*），使用随机兜底。", observation)
         return observation
 
-    def inspect(self):
+    def inspect(self, *, fast_reject=False):
         frame = self.session.capture()
         captured_at = time.monotonic()
         height, width = frame.shape[:2]
         rois = self.layout.scaled(width, height)
-        fields = {name: (read_question_blocks(self.session, frame, roi, self.layout.minimum)
+        first_label = None
+        if fast_reject:
+            first_label = self.session.ocr(frame, rois["label_A"], single_line=True)
+            try:
+                is_label_a = normalize(join_blocks(first_label, self.layout.minimum)).upper() == "A"
+            except QuizError:
+                is_label_a = False
+            if not is_label_a:
+                return frame, captured_at, {"label_A": first_label}, rois
+        fields = {name: (first_label if fast_reject and name == "label_A" else
+                         read_question_blocks(self.session, frame, roi, self.layout.minimum)
                          if name == "question" else
                          self.session.ocr(frame, roi, single_line=name.startswith("label_")))
                   for name, roi in rois.items()}
@@ -444,7 +454,7 @@ def answer_once(reader, session, store: QuizStore, *, provider=None, execute=Fal
                 layout_confirmed=False, allow_trial=False, max_daily_calls=30, random_answer=False,
                 receipt_dir: Path = Path("data/receipts"), sleep=time.sleep,
                 should_stop=None, expected_view_token=None, random_percentage=None, initial_observation=None,
-                input_pause_seconds=INPUT_PAUSE_SECONDS):
+                input_pause_seconds=INPUT_PAUSE_SECONDS, overlap_input_pause=False):
     def require_active():
         if should_stop is not None and should_stop():
             raise QuizError("Operation cancelled; no game click sent.")
@@ -466,6 +476,8 @@ def answer_once(reader, session, store: QuizStore, *, provider=None, execute=Fal
         return result
     require_active()
     remaining = random.uniform(*input_pause_seconds)
+    if overlap_input_pause:
+        remaining = max(0.0, remaining - (time.monotonic() - first.captured_at))
     while remaining > 0:
         require_active()
         interval = min(.1, remaining)

@@ -19,10 +19,19 @@ APP_NAME = "DHXY-Assistant"
 RELEASE_FILES = (
     "config/connection.example.json", "config/dali.layout.json", "config/ring.layout.json", "config/exam.layout.json",
     "config/ai.example.json", "assets/resource/pipeline/dali.json",
+    "assets/pet_battle/auto.png", "assets/pet_battle/close.png", "assets/pet_battle/victory.png",
+    "assets/pet_battle/broom_return.png",
+    *(f"assets/wuyao/{name}.png" for name in ("active", "skill", "skill_choice", "victory")),
+    "assets/activity_popup/header.png", "assets/activity_popup/close.png",
+    *(f"assets/arena_talisman/{name}.png" for name in ("purse", "arena_mark", "close")),
+    *(f"assets/daily_welfare/{name}.png" for name in ("plus", "donate", "close", "draw_backs", "draw_close",
+                                                   "mount_last", "mount_empty", "wash_free", "wash_close",
+                                                   "welfare_done", "home_start", "home_close",
+                                                   "parenting_gift", "parenting_claim", "parenting_close", "home_training")),
     *(f"assets/resource/model/ocr/{name}" for name in FILES),
     "docs/EMULATOR.md", "docs/GUI.md", "docs/WINDOWS_BUILD.md",
 )
-DEPENDENCIES = ("maafw", "MaaAgentBinary", "StrEnum", "numpy", "Pillow",
+DEPENDENCIES = ("maafw", "MaaAgentBinary", "StrEnum", "numpy", "Pillow", "truststore",
                 "PySide6", "PySide6_Essentials", "PySide6_Addons", "shiboken6")
 
 

@@ -12,7 +12,7 @@ from quiz_vision import INPUT_PAUSE_SECONDS, ReadError, join_blocks
 from puzzle_tasks import PuzzleSolver, puzzle_visible
 
 RING_NAME = "200环任务链"
-RING_TRACKER = (677, 104, 151, 210)
+RING_TRACKER = (677, 104, 151, 326)
 ACTIVITY_GRID = (250, 110, 462, 240)
 CLAIM_NPC = "护园大将"
 CLAIM_NPC_NAME = (585, 172, 160, 33)
@@ -112,16 +112,18 @@ def skill_book_item(view):
 
 
 def ring_tracker(view):
-    """Return the first ring title's count and box; a None count means wait, not an input target."""
+    """Return the unique visible ring title's count and box; unreadable counts cannot authorize input."""
     blocks = view.inside(RING_TRACKER)
-    if not blocks:
+    anchors = [b for b in blocks if compact(b.text).startswith("200环")]
+    rows = [[b for b in blocks if abs(b.box[1] + b.box[3] / 2 - anchor.box[1] - anchor.box[3] / 2)
+             <= min(b.box[3], anchor.box[3]) * .45] for anchor in anchors]
+    matches = [(compact(join_blocks(row, .8)), row) for row in rows]
+    matches = [(text, row) for text, row in matches if text.startswith(RING_NAME)]
+    if len(matches) > 1:
+        raise QuizError("无法唯一识别右侧200环任务，未点击。")
+    if not matches:
         return None
-    anchor = min(blocks, key=lambda b: b.box[1] + b.box[3] / 2)
-    row = [b for b in blocks if abs(b.box[1] + b.box[3] / 2 - anchor.box[1] - anchor.box[3] / 2)
-           <= min(b.box[3], anchor.box[3]) * .45]
-    text = compact(join_blocks(row, .8))
-    if not text.startswith(RING_NAME):
-        return None
+    text, row = matches[0]
     # shortcut: the total is fixed at 200; require '/' to distinguish a complete current count from clipped digits.
     match = re.match(re.escape(RING_NAME) + r"\(([0-9]+)/", text)
     current = int(match[1]) if match else None
@@ -188,11 +190,12 @@ def quiz_visible(view):
 
 class RingRunner(DailyRunner):
     def __init__(self, session, runtime_dir, should_stop, on_result=None, *, answer_quiz=None,
-                 on_quiz_retry=None, vision_options=None):
+                 on_quiz_retry=None, vision_options=None, quiz_poll_seconds=None):
         super().__init__(session, runtime_dir, should_stop, on_result, vision_options=vision_options)
         self.folder = runtime_dir / "ring200"
         self.answer_quiz = answer_quiz
         self.on_quiz_retry = on_quiz_retry
+        self.quiz_poll_seconds = quiz_poll_seconds
 
     def select_daily_tracker(self, view):
         size = (view.width, view.height)
@@ -221,7 +224,7 @@ class RingRunner(DailyRunner):
             if selected:
                 return current
             self.emit("日常页签尚未选中，重新确认后再切换一次。" if attempt
-                      else "先切换右侧日常页签，再检查首项200环任务。")
+                      else "先切换右侧日常页签，再检查可见的200环任务。")
             self.tap(current, current.find("日常", DAILY_TAB), urgent=True)
             if attempt + 1 < MAX_DAILY_TAB_CLICKS:
                 view = self.read()
@@ -262,7 +265,7 @@ class RingRunner(DailyRunner):
             self.reader.invalidate()
         self.check_stop()
 
-    def tap_first_ring(self, view, tracked):
+    def tap_ring_tracker(self, view, tracked):
         self.check_stop()
         self._check_tap_view(view)
         if tracked[0] is None:
@@ -370,7 +373,8 @@ class RingRunner(DailyRunner):
             reason = (result.get("decision") or {}).get("reason", "请检查题库或答题设置")
             raise QuizError("200环本题没有可提交答案，已暂停：" + str(reason))
         self.emit("本题已提交一次；可靠正确标记已交给统一答题逻辑处理。")
-        return self.until(lambda v: not quiz_visible(v), "答题后弹窗仍未关闭，未重复提交。", 10)
+        return self.until(lambda v: not quiz_visible(v), "答题后弹窗仍未关闭，未重复提交。", 10,
+                          poll_seconds=self.quiz_poll_seconds)
 
     def hand_in_skill_book(self, view):
         self.check_stop()
@@ -425,7 +429,7 @@ class RingRunner(DailyRunner):
         is_occluded = final_missing = False
         deadline = time.monotonic() + STALL_SECONDS
         try:
-            view = self.read()
+            view = self.start_view()
             if not (handin_visible(view) or monster_dialog(view) or puzzle_visible(view)
                     or quiz_visible(view) or quiz_failure_visible(view)):
                 if world_visible(view):
@@ -479,7 +483,8 @@ class RingRunner(DailyRunner):
                         self.emit(f"答题校验未通过，本次未点击，重新截图识题：{exc}")
                         if time.monotonic() >= deadline:
                             raise QuizError("200环答题校验持续失败超时，已暂停：" + str(exc)) from exc
-                        self.sleep(random.uniform(*QUIZ_RETRY_PAUSE_SECONDS))
+                        self.sleep(self.quiz_poll_seconds if self.quiz_poll_seconds is not None
+                                   else random.uniform(*QUIZ_RETRY_PAUSE_SECONDS))
                         view = self.read()
                         continue
                     deadline = time.monotonic() + STALL_SECONDS
@@ -509,7 +514,7 @@ class RingRunner(DailyRunner):
                     retry_probe_until = 0.0
                 if entry_pending and is_world and tracked[0] == previous:
                     self.emit(f"点击右侧200环任务，继续第 {progress} 环。")
-                    current, clicked = self.tap_first_ring(view, tracked)
+                    current, clicked = self.tap_ring_tracker(view, tracked)
                     if not clicked:
                         view = current
                         entry_pending = False
@@ -521,8 +526,8 @@ class RingRunner(DailyRunner):
                 previous = tracked[0] if is_world else None
                 if not final_missing and time.monotonic() >= deadline:
                     return self.pause(progress)
-                interval = (self.options.poll_seconds if time.monotonic() < retry_probe_until
-                            else self.options.probe_seconds)
+                quiz_poll = self.options.poll_seconds if self.quiz_poll_seconds is None else self.quiz_poll_seconds
+                interval = quiz_poll if time.monotonic() < retry_probe_until else self.options.probe_seconds
                 self.sleep(interval)
                 view = self.read()
         except DailyStopped:

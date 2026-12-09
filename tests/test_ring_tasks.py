@@ -91,12 +91,30 @@ class RingParsingTests(unittest.TestCase):
         for scale in (1, 2):
             self.assertEqual(ring_tracker(screen(scale=scale)), (91, (680, 246, 145, 18)))
 
-    def test_only_first_tracker_item_can_be_used_for_direct_entry(self):
+    def test_visible_ring_tracker_is_found_below_other_tasks(self):
+        for top in (112, 246, 380, 410):
+            for scale in (1, 2):
+                with self.subTest(top=top, scale=scale):
+                    original = screen(scale=scale)
+                    fields = (("其他任务（1/3）", (680, 104, 145, 14)),
+                              ("200环任务链（91/200）", (680, top, 145, 18)))
+                    current = DailyView(original.frame, [TextBlock(text, .99, tuple(v * scale for v in box))
+                                                        for text, box in fields])
+                    self.assertEqual(ring_tracker(current), (91, (680, top, 145, 18)))
+
+    def test_lower_ring_title_fragments_and_count_are_joined_without_other_tasks(self):
         current = screen()
-        current.blocks = [*current.blocks, TextBlock("其他任务（1/3）", .99, (680, 112, 145, 18))]
-        self.assertIsNone(ring_tracker(current))
-        current.blocks = [b for b in current.blocks if not b.text.startswith("其他任务")]
-        self.assertEqual(ring_tracker(current)[0], 91)
+        fields = (("其他任务（1/3）", (680, 112, 145, 18)),
+                  ("200环", (680, 380, 34, 18)), ("任务链", (715, 380, 48, 18)),
+                  ("（91/200）", (765, 380, 60, 18)))
+        lower = DailyView(current.frame, [TextBlock(text, .99, box) for text, box in fields])
+        self.assertEqual(ring_tracker(lower), (91, (680, 380, 145, 18)))
+
+    def test_duplicate_ring_titles_are_not_an_input_target(self):
+        current = screen()
+        duplicate = TextBlock("200环任务链（91/200）", .99, (680, 112, 145, 18))
+        with self.assertRaisesRegex(QuizError, "唯一"):
+            ring_tracker(DailyView(current.frame, [*current.blocks, duplicate]))
 
     def test_split_title_and_count_are_joined(self):
         current = screen()
@@ -248,14 +266,22 @@ class RingRunnerTests(unittest.TestCase):
         assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list], (680, 246, 145, 18))
         self.session.swipe.assert_not_called()
 
-    def test_first_other_task_falls_back_to_activity_even_if_ring_is_lower(self):
-        self.feed("world_other", "weekly_top", "weekly", "weekly", "world", "world", "world", "battle")
+    def test_visible_lower_ring_enters_directly_without_activity_navigation(self):
+        self.feed("world_other", "world_other", "world_other", "battle")
+        with patch.object(self.runner, "open_ring") as activity:
+            self.runner.run()
+        activity.assert_not_called()
+        assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list], (680, 246, 145, 18))
+        self.session.swipe.assert_not_called()
+
+    def test_missing_ring_falls_back_to_activity_without_clicking_other_tasks(self):
+        self.feed("daily_other", "weekly_top", "weekly", "weekly", "world", "world", "world", "battle")
         self.runner.run()
         boxes = [(8, 108, 42, 42), (500, 68, 68, 20), (421, 316, 42, 20)]
         assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list], *boxes)
         self.session.swipe.assert_not_called()
 
-    def test_start_selects_daily_before_first_ring_or_activity_fallback(self):
+    def test_start_selects_daily_before_visible_ring_at_any_position(self):
         for first_ring in (True, False):
             with self.subTest(first_ring=first_ring):
                 frames = iter((events_screen(first_ring=first_ring), events_screen(first_ring=first_ring),
@@ -265,12 +291,8 @@ class RingRunnerTests(unittest.TestCase):
                 with patch.object(self.runner, "open_ring", return_value=screen()) as activity:
                     self.runner.run()
                 clicks = [call.args for call in self.session.click.call_args_list]
-                if first_ring:
-                    activity.assert_not_called()
-                    assert_clicks_in_boxes(self, clicks, (695, 82, 30, 18), (680, 246, 145, 18))
-                else:
-                    activity.assert_called_once()
-                    assert_clicks_in_boxes(self, clicks, (695, 82, 30, 18))
+                activity.assert_not_called()
+                assert_clicks_in_boxes(self, clicks, (695, 82, 30, 18), (680, 246, 145, 18))
 
     def test_daily_tab_switch_rechecks_page_and_waits_for_selection_once(self):
         self.runner.on_quiz_retry = MagicMock()
@@ -344,14 +366,49 @@ class RingRunnerTests(unittest.TestCase):
                         if b.text.startswith("200环") else b for b in fresh.blocks]
         with patch.object(self.runner, "read", return_value=fresh) as read, \
                 patch("ring_tasks.random.uniform", return_value=.4):
-            self.runner.tap_first_ring(initial, ring_tracker(initial))
+            self.runner.tap_ring_tracker(initial, ring_tracker(initial))
         read.assert_called_once()
         assert_clicks_in_boxes(self, [self.session.click.call_args.args], (1360, 240, 290, 36))
+
+    def test_reordered_tasks_during_pause_use_fresh_lower_ring_box(self):
+        for scale in (1, 2):
+            with self.subTest(scale=scale):
+                self.session.click.reset_mock()
+                initial = screen(scale=scale)
+                fields = (("日常", (695, 82, 30, 18)), ("活动", (768, 82, 30, 18)),
+                          ("其他任务（1/3）", (680, 112, 145, 18)),
+                          ("200环任务链（91/200）", (680, 380, 145, 18)))
+                fresh = DailyView(initial.frame, [TextBlock(text, .99, tuple(v * scale for v in box))
+                                                 for text, box in fields])
+                with patch.object(self.runner, "read", return_value=fresh), \
+                        patch("ring_tasks.random.uniform", return_value=.6):
+                    returned, clicked = self.runner.tap_ring_tracker(initial, ring_tracker(initial))
+                self.assertTrue(clicked)
+                self.assertIs(returned, fresh)
+                assert_clicks_in_boxes(self, [self.session.click.call_args.args],
+                                       tuple(v * scale for v in (680, 380, 145, 18)))
+
+    def test_duplicate_or_unreadable_lower_ring_after_pause_cancels_input(self):
+        for unreadable in (False, True):
+            with self.subTest(unreadable=unreadable):
+                fresh = screen("world_other")
+                extra = TextBlock("200环任务链" if unreadable else "200环任务链（91/200）",
+                                  .99, (680, 380, 145, 18))
+                blocks = [b for b in fresh.blocks if not unreadable or not b.text.startswith("200环")]
+                current = DailyView(fresh.frame, [*blocks, extra])
+                with patch.object(self.runner, "read", return_value=current):
+                    if unreadable:
+                        _, clicked = self.runner.tap_ring_tracker(screen(), ring_tracker(screen()))
+                        self.assertFalse(clicked)
+                    else:
+                        with self.assertRaisesRegex(QuizError, "唯一"):
+                            self.runner.tap_ring_tracker(screen(), ring_tracker(screen()))
+                self.session.click.assert_not_called()
 
     def test_ring_progress_advance_during_click_pause_is_not_an_error(self):
         self.feed(("world", 172))
         initial = screen(count=171)
-        current, clicked = self.runner.tap_first_ring(initial, ring_tracker(initial))
+        current, clicked = self.runner.tap_ring_tracker(initial, ring_tracker(initial))
         self.assertFalse(clicked)
         self.assertEqual(ring_tracker(current)[0], 172)
         self.session.click.assert_not_called()
@@ -381,28 +438,28 @@ class RingRunnerTests(unittest.TestCase):
         for fresh in (screen(count=90), screen(scale=2)):
             with self.subTest():
                 with patch.object(self.runner, "read", return_value=fresh), self.assertRaises(QuizError):
-                    self.runner.tap_first_ring(screen(), ring_tracker(screen()))
+                    self.runner.tap_ring_tracker(screen(), ring_tracker(screen()))
         self.session.click.assert_not_called()
 
     def test_pathfinding_start_during_recheck_skips_only_current_click(self):
         fresh = screen()
         fresh.blocks = [*fresh.blocks, TextBlock("自动寻路中…", .99, (330, 370, 120, 20))]
         with patch.object(self.runner, "read", return_value=fresh):
-            _, clicked = self.runner.tap_first_ring(screen(), ring_tracker(screen()))
+            _, clicked = self.runner.tap_ring_tracker(screen(), ring_tracker(screen()))
         self.assertFalse(clicked)
         self.session.click.assert_not_called()
 
-    def test_changed_first_item_quiz_or_stopped_during_pause_has_no_click(self):
-        for kind in ("world_other", "quiz", "battle"):
+    def test_missing_ring_quiz_or_stopped_during_pause_has_no_click(self):
+        for kind in ("daily_other", "quiz", "battle"):
             with self.subTest(kind=kind):
                 self.feed(kind)
-                current, clicked = self.runner.tap_first_ring(screen(), ring_tracker(screen()))
+                current, clicked = self.runner.tap_ring_tracker(screen(), ring_tracker(screen()))
                 self.assertFalse(clicked)
                 self.assertIsNotNone(current)
         self.session.click.assert_not_called()
         self.runner.sleep = lambda _: setattr(self.runner, "should_stop", lambda: True)
         with self.assertRaises(DailyStopped):
-            self.runner.tap_first_ring(screen(), ring_tracker(screen()))
+            self.runner.tap_ring_tracker(screen(), ring_tracker(screen()))
         self.session.click.assert_not_called()
 
     def test_progress_changes_reset_stall_timer_without_new_clicks(self):
@@ -501,7 +558,7 @@ class RingRunnerTests(unittest.TestCase):
         hidden = screen()
         hidden.blocks = [TextBlock("200环任务链（9", .99, b.box)
                          if b.text.startswith("200环") else b for b in hidden.blocks]
-        current, clicked = self.runner.tap_first_ring(hidden, ring_tracker(hidden))
+        current, clicked = self.runner.tap_ring_tracker(hidden, ring_tracker(hidden))
         self.assertIs(current, hidden)
         self.assertFalse(clicked)
         self.session.click.assert_not_called()
@@ -576,8 +633,10 @@ class RingRunnerTests(unittest.TestCase):
         self.runner.save.assert_not_called()
 
     def test_temporary_disappearance_or_wrong_tab_after_ring199_is_not_completion(self):
+        events = events_screen()
+        wrong_tab = DailyView(events.frame, screen("world_other", count=199).blocks)
         frames = iter((screen(count=199), screen(count=199), screen(count=199), screen("daily_other"),
-                       events_screen(), events_screen(), screen("battle")))
+                       wrong_tab, wrong_tab, screen("battle")))
         self.runner.read = lambda: next(frames, screen("battle"))
         self.assertEqual(self.runner.run()["reason"], "needs_attention")
         self.session.click.assert_called_once()
@@ -834,12 +893,13 @@ class RingRunnerTests(unittest.TestCase):
         self.session.click.assert_called_once()
         self.runner.on_quiz_retry.assert_not_called()
 
-    def test_failure_recovery_does_not_click_a_lower_ring_item(self):
-        self.feed("failure", "world_other")
-        self.runner.answer_quiz = MagicMock()
-        self.assertEqual(self.runner.run()["reason"], "needs_attention")
-        self.session.click.assert_called_once()
-        self.runner.answer_quiz.assert_not_called()
+    def test_failure_recovery_resumes_visible_lower_ring_once(self):
+        self.feed("failure", "world_other", "world_other", "quiz", ("world_other", 200))
+        self.runner.answer_quiz = MagicMock(return_value={"click_sent": True})
+        self.assertEqual(self.runner.run()["reason"], "completed")
+        assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list],
+                               (260, 395, 290, 55), (680, 246, 145, 18))
+        self.runner.answer_quiz.assert_called_once()
 
     def test_stop_after_dismiss_click_does_not_rearm_or_resume(self):
         self.runner.should_stop = lambda: self.session.click.called
@@ -867,7 +927,7 @@ class RingRunnerTests(unittest.TestCase):
 
     def test_ring_entry_recheck_does_not_click_event_tab_content(self):
         with patch.object(self.runner, "read", return_value=events_screen(first_ring=True)):
-            _, clicked = self.runner.tap_first_ring(screen(), ring_tracker(screen()))
+            _, clicked = self.runner.tap_ring_tracker(screen(), ring_tracker(screen()))
         self.assertFalse(clicked)
         self.session.click.assert_not_called()
 
@@ -895,7 +955,7 @@ class RingRunnerTests(unittest.TestCase):
                                  (683.88, 110.7111, 104.77125, 13.57778)),
                         *[b for b in fresh.blocks if not b.text.startswith("200环")]]
         with patch.object(self.runner, "read", return_value=fresh):
-            self.runner.tap_first_ring(initial, ring_tracker(initial))
+            self.runner.tap_ring_tracker(initial, ring_tracker(initial))
         assert_clicks_in_boxes(self, [self.session.click.call_args.args], fresh.blocks[0].box)
 
     def test_progress_regression_is_not_clicked(self):

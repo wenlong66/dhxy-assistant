@@ -1,0 +1,48 @@
+{
+  "reference_size": [
+    834,
+    470
+  ],
+  "source_size": [
+    1600,
+    900
+  ],
+  "crop_origin": [
+    250,
+    88
+  ],
+  "crop_file": "welfare_resume_mount_1600.png",
+  "blocks": [
+    {
+      "text": "坐骑福利",
+      "score": 0.998031,
+      "box": [
+        375.82125,
+        67.88888888888889,
+        80.79375,
+        18.8
+      ]
+    },
+    {
+      "text": "今日一次免费洗炼，请选择坐骑",
+      "score": 0.996507,
+      "box": [
+        163.15125,
+        99.74444444444444,
+        210.06375,
+        17.755555555555556
+      ]
+    },
+    {
+      "text": "梦魇",
+      "score": 0.884093,
+      "box": [
+        228.82875,
+        296.1,
+        32.83875,
+        18.27777777777778
+      ]
+    }
+  ],
+  "scope": "2026-12-08 11:19:38 mount popup; local ROI OCR and same-frame templates; top ticker redacted; no device input"
+}

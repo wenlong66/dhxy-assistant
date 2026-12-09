@@ -45,6 +45,27 @@ class SettingsAndBankTests(unittest.TestCase):
                     gui_backend.ai_settings()
                 self.assertNotIn("secret", str(error.exception))
 
+    def test_ai_local_config_supports_optional_base_url_without_rewriting_file(self):
+        target = self.base / "ai.local.json"
+        content = json.dumps({"model": " test-model ", "api_key": " test-key ",
+                              "base_url": " https://api.example.invalid/v1/ "})
+        target.write_text(content, encoding="utf-8")
+        with patch.object(gui_backend, "LOCAL_AI_CONFIG", target):
+            self.assertEqual(gui_backend.ai_settings(), {"model": "test-model", "api_key": "test-key",
+                                                        "base_url": "https://api.example.invalid/v1"})
+        self.assertEqual(target.read_text(encoding="utf-8"), content)
+
+    def test_ai_local_config_rejects_bad_base_url_without_exposing_values(self):
+        target = self.base / "ai.local.json"
+        for base_url in ("", 42, "not-a-url", "https://user:private-value@example.invalid/v1",
+                         "https://example.invalid/v1?key=private-value"):
+            with self.subTest(base_url=base_url), patch.object(gui_backend, "LOCAL_AI_CONFIG", target):
+                target.write_text(json.dumps({"model": "test-model", "api_key": "private-value",
+                                              "base_url": base_url}), encoding="utf-8")
+                with self.assertRaises(QuizError) as error:
+                    gui_backend.ai_settings()
+                self.assertNotIn("private-value", str(error.exception))
+
     def test_config_unknown_key_cannot_be_saved(self):
         target = self.base / "local.json"
         with patch.object(gui_backend, "LOCAL_CONFIG", target):
@@ -173,10 +194,51 @@ class BackendSessionTests(unittest.TestCase):
             runner.return_value.run.side_effect = run
             result = self.backend.auto_daily(selected=["大理寺答题"], should_stop=stopped)
         self.assertEqual(result["reason"], "completed")
-        auto.assert_called_once_with(random_percentage=0, use_ai=False, model="", api_key="",
-                                     max_daily_calls=30, allow_trial=False, should_stop=stopped, on_result=progress)
+        auto.assert_called_once_with(random_percentage=0, use_ai=False, model="", api_key="", base_url=None,
+                                     max_daily_calls=30, allow_trial=False, input_pause_seconds=(.1, .3), poll_seconds=.1,
+                                     should_stop=stopped, on_result=progress)
         provider.assert_not_called()
         self.assertFalse(self.backend.session.execute)
+
+    def test_custom_quiz_pacing_reaches_submission_and_refresh_poll(self):
+        self.backend.connect()
+        with patch.object(gui_backend, "DailyRunner"), patch.object(gui_backend, "UnifiedQuizReader") as reader, \
+                patch.object(self.backend, "answer", return_value={"click_sent": True}) as answer, \
+                patch("gui_backend.time.sleep") as sleep:
+            reader.return_value.read.side_effect = [ReadError("refreshing"), self.auto_frame(1, 1)]
+            result = self.backend.auto_answer(should_stop=lambda: False,
+                                             input_pause_seconds=(.05, .15), poll_seconds=.07)
+        self.assertEqual(result["submitted"], 1)
+        self.assertEqual(answer.call_args.kwargs["input_pause_seconds"], (.05, .15))
+        self.assertTrue(answer.call_args.kwargs["overlap_input_pause"])
+        self.assertNotIn("poll_seconds", answer.call_args.kwargs)
+        sleep.assert_called_once_with(.07)
+
+    def test_long_custom_quiz_poll_can_be_stopped_without_waiting_whole_interval(self):
+        self.backend.connect()
+        stopped = False
+        def stop_after_first_chunk(seconds):
+            nonlocal stopped
+            stopped = True
+        with patch.object(gui_backend, "DailyRunner"), patch.object(gui_backend, "UnifiedQuizReader") as reader, \
+                patch.object(self.backend, "answer") as answer, \
+                patch("gui_backend.time.sleep", side_effect=stop_after_first_chunk) as sleep:
+            reader.return_value.read.side_effect = ReadError("refreshing")
+            result = self.backend.auto_answer(should_stop=lambda: stopped, poll_seconds=2.)
+        self.assertEqual(result, {"submitted": 0, "reason": "stopped"})
+        sleep.assert_called_once_with(.1)
+        reader.return_value.read.assert_called_once()
+        answer.assert_not_called()
+
+    def test_invalid_quiz_pacing_is_rejected_before_device_access(self):
+        for pause, poll in (((1., .2), .2), ((0., 6.), .2), ((float("nan"), 1.), .2),
+                            ((0., 1.), 0.), ((0., 1.), float("inf")), ((0., 1.), True)):
+            with self.subTest(pause=pause, poll=poll):
+                for command, extra in ((self.backend.auto_answer, {}),
+                                       (self.backend.auto_daily, {"selected": ["大理寺答题"]}),
+                                       (self.backend.auto_ring, {})):
+                    with self.assertRaisesRegex(QuizError, "等待|间隔"):
+                        command(should_stop=lambda: False, input_pause_seconds=pause, poll_seconds=poll, **extra)
 
     def test_daily_task_interval_maximum_is_forwarded_to_runner(self):
         self.backend.connect()
@@ -190,17 +252,36 @@ class BackendSessionTests(unittest.TestCase):
         with patch.object(gui_backend, "OpenAIProvider") as provider, \
                 patch.object(gui_backend, "answer_once", return_value={"click_sent": False}) as answer:
             self.backend.answer(use_ai=True, model="test-model", api_key="test-key",
-                                random_percentage=40, allow_trial=True)
-        provider.assert_called_once_with(model="test-model", api_key="test-key")
+                                base_url="https://api.example.invalid/v1", random_percentage=40, allow_trial=True)
+        provider.assert_called_once_with(model="test-model", api_key="test-key",
+                                         base_url="https://api.example.invalid/v1")
         self.assertEqual(answer.call_args.kwargs["random_percentage"], 40)
+        self.assertFalse(answer.call_args.kwargs["overlap_input_pause"])
         with patch.object(gui_backend, "DailyRunner") as runner, \
                 patch.object(self.backend, "auto_answer", return_value={"reason": "completed"}) as auto:
             runner.return_value.run.side_effect = lambda _: runner.call_args.kwargs["answer_quiz"](None)
             self.backend.auto_daily(selected=["大理寺答题"], should_stop=lambda: False,
-                                    random_percentage=40, use_ai=True, model="test-model", api_key="test-key")
+                                    random_percentage=40, use_ai=True, model="test-model", api_key="test-key",
+                                    base_url="https://api.example.invalid/v1", input_pause_seconds=(.1, .3), poll_seconds=.07)
+        self.assertEqual(auto.call_args.kwargs["input_pause_seconds"], (.1, .3))
+        self.assertEqual(auto.call_args.kwargs["poll_seconds"], .07)
+        self.assertEqual(auto.call_args.kwargs["base_url"], "https://api.example.invalid/v1")
         self.assertTrue(auto.call_args.kwargs["use_ai"])
         self.assertEqual(auto.call_args.kwargs["random_percentage"], 40)
         self.assertEqual(auto.call_args.kwargs["api_key"], "test-key")
+
+    def test_ring_quiz_forwards_custom_base_url_to_shared_answer(self):
+        self.backend.connect()
+        with patch.object(gui_backend, "RingRunner") as runner, \
+                patch.object(self.backend, "answer", return_value={"click_sent": True}) as answer:
+            runner.return_value.run.side_effect = lambda: runner.call_args.kwargs["answer_quiz"]()
+            self.backend.auto_ring(should_stop=lambda: False, use_ai=True, model="test-model", api_key="test-key",
+                                   base_url="https://api.example.invalid/v1", input_pause_seconds=(.1, .3), poll_seconds=.07)
+        self.assertEqual(answer.call_args.kwargs["input_pause_seconds"], (.1, .3))
+        self.assertEqual(runner.call_args.kwargs["quiz_poll_seconds"], .07)
+        self.assertEqual(answer.call_args.kwargs["base_url"], "https://api.example.invalid/v1")
+        self.assertTrue(answer.call_args.kwargs["overlap_input_pause"])
+        self.assertFalse(self.backend.session.execute)
 
     def test_guard_uses_the_shared_layout_reader_without_task_title(self):
         self.backend.connect()
@@ -212,6 +293,42 @@ class BackendSessionTests(unittest.TestCase):
     def auto_frame(self, number, total=3):
         question = Question(f"第{number}/{total}题:测试{number}？", (("A", "甲"), ("B", "乙")), f"frame-{number}")
         return Observation(question, (834, 470), {"A": (277, 250, 172, 58), "B": (462, 250, 173, 58)}, time.monotonic())
+
+    def test_daily_ai_native_https_answer_reaches_single_guarded_submission(self):
+        import io
+        import ssl
+        from urllib import request
+        self.backend.connect()
+        response = {"status": "completed", "output": [{"type": "message", "content": [{
+            "type": "output_text", "text": json.dumps({"decision": "answer", "answer_text": "甲",
+                                                       "reason_summary": "offline fixture"})}]}]}
+        progress = MagicMock()
+        with patch.object(gui_backend, "DailyRunner") as runner, \
+                patch.object(gui_backend, "UnifiedQuizReader") as reader, \
+                patch("quiz_core.request.build_opener") as opener, \
+                patch.object(gui_backend, "answer_once", side_effect=lambda *args, **kwargs: answer_once(
+                    *args, sleep=lambda _: None, **kwargs)):
+            runner.return_value.run.side_effect = lambda _: runner.call_args.kwargs["answer_quiz"](progress)
+            reader.return_value.read.side_effect = lambda: self.auto_frame(1, 1)
+            opener.return_value.open.return_value = io.StringIO(json.dumps(response))
+            options = {"use_ai": True, "model": "test-model", "api_key": "test-key",
+                       "base_url": "https://api.example.invalid/v1", "random_percentage": 0}
+            result = self.backend.auto_daily(selected=["大理寺答题"], should_stop=lambda: False, **options)
+            self.assertEqual(result, {"reason": "completed", "submitted": 1})
+            self.assertEqual(self.backend.session.click_count, 1)
+            self.assertEqual(progress.call_args.args[0]["decision"]["origin"], "openai")
+            handlers = opener.call_args.args
+            self.assertTrue(any(isinstance(handler, request.HTTPSHandler)
+                                and handler._context.verify_mode == ssl.CERT_REQUIRED
+                                and handler._context.check_hostname for handler in handlers))
+            self.assertEqual(opener.return_value.open.call_args.args[0].full_url,
+                             "https://api.example.invalid/v1/responses")
+            with self.assertRaises(QuizError):
+                self.backend.answer(execute=True, layout_confirmed=True, allow_trial=True,
+                                    reader=reader.return_value, **options)
+            self.assertEqual(self.backend.session.click_count, 1)
+            opener.return_value.open.assert_called_once()
+        self.assertFalse(self.backend.session.execute)
 
     def test_auto_ten_questions_with_real_submission_guards_and_store(self):
         for random_answer in (True, False):
@@ -232,10 +349,12 @@ class BackendSessionTests(unittest.TestCase):
                     gui_backend, "OpenAIProvider", return_value=provider
                 ), patch.object(gui_backend, "answer_once", side_effect=lambda *args, **kw: answer_once(
                     *args, sleep=lambda _: None, **kw
-                )):
+                )) as submit:
                     reader.return_value.read.side_effect = lambda: self.auto_frame(self.backend.session.click_count + 1, 10)
                     result = self.backend.auto_answer(random_answer=random_answer, model="test-model", layout_confirmed=False,
                                                      should_stop=lambda: False, on_result=progress.append)
+                    self.assertTrue(all(call.kwargs["input_pause_seconds"] == (0.1, 0.3)
+                                        and call.kwargs["overlap_input_pause"] for call in submit.call_args_list))
                 self.assertEqual(result, {"submitted": 10, "reason": "completed"})
                 self.assertEqual(self.backend.session.click_count, 10)
                 self.assertEqual([r["question_number"] for r in progress], list(range(1, 11)))
@@ -265,11 +384,12 @@ class BackendSessionTests(unittest.TestCase):
         self.backend.connect()
         with patch.object(gui_backend, "UnifiedQuizReader") as reader, patch.object(
             self.backend, "answer", return_value={"click_sent": True}
-        ) as answer, patch("gui_backend.time.sleep"):
+        ) as answer, patch("gui_backend.time.sleep") as sleep:
             reader.return_value.read.side_effect = [QuizError("transition"), self.auto_frame(1, 1)]
             self.assertEqual(self.backend.auto_answer(random_answer=True, layout_confirmed=True,
                                                      should_stop=lambda: False)["submitted"], 1)
             answer.assert_called_once()
+            sleep.assert_called_once_with(0.1)
 
     def test_auto_retries_post_ai_ocr_failure_without_rebilling_or_double_click(self):
         self.backend.connect()
@@ -287,10 +407,11 @@ class BackendSessionTests(unittest.TestCase):
             gui_backend, "OpenAIProvider", return_value=provider
         ), patch.object(gui_backend, "answer_once", side_effect=lambda *args, **kw: answer_once(
             *args, sleep=lambda _: None, **kw
-        )), patch("gui_backend.time.sleep"):
+        )), patch("gui_backend.time.sleep") as sleep:
             reader.return_value.read.side_effect = read
             result = self.backend.auto_answer(random_answer=False, use_ai=True, allow_trial=True,
                                               model="test-model", should_stop=lambda: False)
+        sleep.assert_called_once_with(0.1)
         self.assertEqual(result["submitted"], 1)
         self.assertEqual(reads, 4)
         self.assertEqual(provider.answer.call_count, 1)
@@ -303,10 +424,11 @@ class BackendSessionTests(unittest.TestCase):
         results = []
         with patch.object(gui_backend, "UnifiedQuizReader") as reader, patch.object(
             self.backend, "answer", side_effect=lambda **kw: {"click_sent": True}
-        ) as answer, patch("gui_backend.time.sleep"):
+        ) as answer, patch("gui_backend.time.sleep") as sleep:
             reader.return_value.read.side_effect = frames
             result = self.backend.auto_answer(random_answer=True, layout_confirmed=True,
                                              should_stop=lambda: False, on_result=results.append)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(0.1,), (0.1,)])
         self.assertEqual(result["submitted"], 3)
         self.assertEqual(result["reason"], "completed")
         self.assertEqual(answer.call_count, 3)
@@ -363,7 +485,7 @@ class BackendSessionTests(unittest.TestCase):
         frame = self.auto_frame(1)
         with patch.object(gui_backend, "UnifiedQuizReader") as reader, patch.object(
             self.backend, "answer", return_value={"click_sent": True}
-        ) as answer, patch("gui_backend.time.sleep"), patch(
+        ) as answer, patch.object(gui_backend.DailyRunner, "start_view"), patch("gui_backend.time.sleep"), patch(
             "gui_backend.time.monotonic", side_effect=[0, 0, 0, 10]
         ):
             reader.return_value.read.return_value = frame

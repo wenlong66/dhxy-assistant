@@ -19,8 +19,14 @@ CORNERS = ((True, False, False, True), (True, True, False, False),
 MAX_OPERATIONS = 10
 EDGE_BAND = 15
 EDGE_MARGIN = 20
-FADE_MINIMUM = .7
-FADE_MAXIMUM = .3
+FRAME_COVERAGE_MINIMUM = .7
+EDGE_SAMPLE_COUNT = 9
+EDGE_SAMPLE_SIZE = 5
+EDGE_SAMPLE_INSET = 6
+EDGE_COLOR_STD_MAXIMUM = 8
+EDGE_COLOR_DISTANCE_MAXIMUM = 24
+FRAME_SAMPLE_MINIMUM = 7
+INTERIOR_SAMPLE_MAXIMUM = 2
 FRAME_RED_GREEN_MINIMUM = 10
 FRAME_GREEN_BLUE_MINIMUM = 15
 SWAP_SETTLE_SECONDS = (1.0, 1.5)
@@ -61,21 +67,46 @@ def puzzle_tiles(view):
     return tiles
 
 
+def _cream_pixels(colors):
+    signed = colors.astype(float)
+    blue, green, red = (signed[..., i] for i in range(3))
+    # shortcut: this skin uses warm cream frames; recalibrate if frame colors change.
+    return ((red > 180) & (green > 150) & (signed.max(axis=-1) - signed.min(axis=-1) < 80)
+            & (red - green > FRAME_RED_GREEN_MINIMUM) & (green - blue > FRAME_GREEN_BLUE_MINIMUM))
+
+
+def _edge_is_frame(band):
+    radius = EDGE_SAMPLE_SIZE // 2
+    centers = np.rint(np.linspace(radius, band.shape[1] - radius - 1, EDGE_SAMPLE_COUNT)).astype(int)
+    patches = np.stack([band[EDGE_SAMPLE_INSET:EDGE_SAMPLE_INSET + EDGE_SAMPLE_SIZE,
+                             center - radius:center + radius + 1] for center in centers])
+    colors = np.median(patches, axis=(1, 2))
+    supports = (_cream_pixels(colors)
+                & (patches.astype(float).std(axis=(1, 2)).max(axis=1) <= EDGE_COLOR_STD_MAXIMUM))
+    if supports.any():
+        reference = np.median(colors[supports], axis=0)
+        supports = supports & (np.abs(colors - reference).max(axis=1) <= EDGE_COLOR_DISTANCE_MAXIMUM)
+    votes = int(supports.sum())
+    # Full-band support catches obstruction between otherwise convincing sample patches.
+    coverage = float(_cream_pixels(band).mean())
+    if votes >= FRAME_SAMPLE_MINIMUM and coverage >= FRAME_COVERAGE_MINIMUM:
+        return True
+    if votes <= INTERIOR_SAMPLE_MAXIMUM and coverage < FRAME_COVERAGE_MINIMUM:
+        return False
+    return None
+
+
 def corner_order(tiles):
     if len(tiles) != 4 or any(tile.shape != (159, 158, 3) for tile in tiles):
         raise QuizError("拼图尺寸与已校准的2×2布局不符。")
     order = ()
     for tile in tiles:
-        blue, green, red = (tile[:, :, i].astype(int) for i in range(3))
-        # shortcut: this skin uses warm cream frames; recalibrate if frame colors change.
-        fade = ((red > 180) & (green > 150) & (tile.max(axis=2).astype(int) - tile.min(axis=2) < 80)
-                & (red - green > FRAME_RED_GREEN_MINIMUM) & (green - blue > FRAME_GREEN_BLUE_MINIMUM))
         m, n = EDGE_MARGIN, EDGE_BAND
-        scores = tuple(float(edge.mean()) for edge in
-                       (fade[:n, m:-m], fade[m:-m, -n:], fade[-n:, m:-m], fade[m:-m, :n]))
-        if any(FADE_MAXIMUM < score < FADE_MINIMUM for score in scores):
+        bands = (tile[:n, m:-m], tile[m:-m, -n:][:, ::-1].transpose(1, 0, 2),
+                 tile[-n:, m:-m][::-1], tile[m:-m, :n].transpose(1, 0, 2))
+        exterior = tuple(_edge_is_frame(band) for band in bands)
+        if any(edge is None for edge in exterior):
             raise QuizError("拼图外边缘不明确，未尝试交换。")
-        exterior = tuple(score >= FADE_MINIMUM for score in scores)
         if exterior not in CORNERS:
             raise QuizError("拼图不是已校准的四角图片，未尝试交换。")
         order = (*order, CORNERS.index(exterior))

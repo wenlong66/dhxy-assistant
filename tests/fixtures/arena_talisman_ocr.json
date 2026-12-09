@@ -1,0 +1,228 @@
+{
+  "reference_size": [
+    834,
+    470
+  ],
+  "source_size": [
+    1600,
+    900
+  ],
+  "coordinate_format": "popup boxes and regions are 834x470 reference coordinates; raw_popup/raw_regions are original 1600x900 pixel coordinates",
+  "popup": [
+    {
+      "text": "符文须弥袋",
+      "score": 0.999897,
+      "box": [
+        364.875,
+        63.711111111111116,
+        99.0375,
+        19.844444444444445
+      ]
+    },
+    {
+      "text": "竞技场假日符",
+      "score": 0.998035,
+      "box": [
+        530.11125,
+        146.74444444444444,
+        90.6975,
+        17.233333333333334
+      ]
+    },
+    {
+      "text": "使用",
+      "score": 0.999418,
+      "box": [
+        544.185,
+        343.62222222222226,
+        59.4225,
+        21.41111111111111
+      ]
+    }
+  ],
+  "raw_popup": [
+    {
+      "text": "符文须弥袋",
+      "score": 0.999897,
+      "box": [
+        700,
+        122,
+        190,
+        38
+      ]
+    },
+    {
+      "text": "竞技场假日符",
+      "score": 0.998035,
+      "box": [
+        1017,
+        281,
+        174,
+        33
+      ]
+    },
+    {
+      "text": "使用",
+      "score": 0.999418,
+      "box": [
+        1044,
+        658,
+        114,
+        41
+      ]
+    }
+  ],
+  "regions": {
+    "title": [
+      355,
+      58,
+      125,
+      34
+    ],
+    "selected_name": [
+      525,
+      145,
+      100,
+      20
+    ],
+    "use": [
+      505,
+      335,
+      140,
+      42
+    ]
+  },
+  "raw_regions": {
+    "title": [
+      681,
+      111,
+      240,
+      66
+    ],
+    "selected_name": [
+      1007,
+      277,
+      193,
+      39
+    ],
+    "use": [
+      968,
+      641,
+      270,
+      81
+    ]
+  },
+  "window_crop": {
+    "file": "arena_talisman_window.png",
+    "origin": [
+      249,
+      80
+    ],
+    "size": [
+      1124,
+      701
+    ],
+    "redactions": "all item quantities and selected owned-quantity line; restores only quantity-free arena glyph"
+  },
+  "calibration": {
+    "purse": {
+      "template": "purse.png",
+      "reference_roi": [
+        635,
+        408,
+        41,
+        40
+      ],
+      "source_1_crop": [
+        642,
+        107,
+        69,
+        67
+      ],
+      "estimated_source_1_to_source_2_scale": 1.14,
+      "source_2_match_ncc": 0.879913532571709,
+      "note": "Source 1 is cropped/resized; full-frame mapping inferred against modal-dimmed source 2. Source 2 purse is behind a modal and is not an eligible clicking state."
+    },
+    "arena_mark": {
+      "template": "arena_mark.png",
+      "grid_origin": [
+        165,
+        146
+      ],
+      "grid_stride": [
+        57,
+        66
+      ],
+      "relative_roi": [
+        22,
+        32,
+        12,
+        12
+      ],
+      "search_radius": 4,
+      "card_click_relative_roi": [
+        4,
+        4,
+        43,
+        24
+      ],
+      "native_crop": [
+        796,
+        340,
+        24,
+        24
+      ],
+      "positive_slot": [
+        0,
+        4
+      ],
+      "negative_slots": 14,
+      "tested_frame_sizes": [
+        [
+          834,
+          470
+        ],
+        [
+          1600,
+          900
+        ],
+        [
+          1668,
+          940
+        ]
+      ],
+      "result": "Only slot [0,4] passes unchanged global template thresholds at all tested sizes, on original unredacted screenshot. Other quantities are masked in saved window fixture."
+    },
+    "close": {
+      "template": "close.png",
+      "reference_roi": [
+        680,
+        48,
+        27,
+        27
+      ],
+      "native_crop": [
+        1304,
+        91,
+        53,
+        53
+      ],
+      "tested_frame_sizes": [
+        [
+          834,
+          470
+        ],
+        [
+          1600,
+          900
+        ],
+        [
+          1668,
+          940
+        ]
+      ]
+    },
+    "ocr_marker_note": "Neither full-grid OCR nor direct badge OCR recognized the competition glyph; use the calibrated glyph template.",
+    "validation_scope": "same supplied frame plus scaled replays; no ADB, input, independent subsequent frames, or actual item consumption"
+  }
+}

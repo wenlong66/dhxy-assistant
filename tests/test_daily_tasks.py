@@ -421,8 +421,10 @@ class DailyRunnerTests(unittest.TestCase):
                               for b in current.blocks]
             return current
 
-        with patch.object(self.session, "current_view", side_effect=current_view):
+        with patch.object(self.session, "current_view", side_effect=current_view), \
+                patch("arena_talisman.use_arena_talisman", return_value=False) as pouch:
             result = self.runner.run(["卓越竞技场", "五环任务"])
+        pouch.assert_called_once()
         self.assertEqual(result["completed"], ["五环任务"])
         self.assertEqual(result["pending"], ["卓越竞技场"])
         assert_clicks_in_boxes(self, [(x, y) for scene, x, y in self.session.clicks if scene == "list"],
@@ -467,21 +469,18 @@ class DailyRunnerTests(unittest.TestCase):
         self.assertEqual(sum(scene == "dig_popup" for scene, _, _ in self.session.clicks), 1)
 
     def test_task_interval_varies_between_completed_tasks_and_refreshes_click_views(self):
-        delays = iter((10, 180))
-        reward_delays = iter((8, 15))
+        delays = iter((10, 120))
         def random_delay(low, high):
-            if (low, high) == (8, 15):
-                return next(reward_delays)
-            return next(delays) if (low, high) == (10, 180) else 0.25
+            return next(delays) if (low, high) == (10, 120) else 0.4
         with patch("daily_tasks.random.uniform", side_effect=random_delay) as uniform, \
                 patch.object(self.runner, "sleep", wraps=self.runner.sleep) as sleep:
             result = self.runner.run(LEGACY_TASKS)
         self.assertEqual(result["reason"], "completed")
-        self.assertEqual([call.args[0] for call in sleep.call_args_list if call.args[0] >= 8], [8, 10, 180, 15])
-        self.assertEqual(sum(call.args == (10, 180) for call in uniform.call_args_list), 2)
-        self.assertEqual(sum(call.args == (8, 15) for call in uniform.call_args_list), 2)
+        self.assertEqual([call.args[0] for call in sleep.call_args_list if call.args[0] >= 8], [10, 120])
+        self.assertEqual(sum(call.args == (10, 120) for call in uniform.call_args_list), 2)
+        self.assertFalse(any(call.args == (8, 15) for call in uniform.call_args_list))
 
-    def test_document_keeps_long_interval_and_quiz_uses_reward_interval(self):
+    def test_document_and_quiz_do_not_add_task_intervals(self):
         for name in ("宝图任务", "大理寺答题"):
             with self.subTest(name=name):
                 runner = DailyRunner(self.session, Path(self.tmp.name), lambda: False, task_interval_max=18)
@@ -502,10 +501,9 @@ class DailyRunnerTests(unittest.TestCase):
                         patch.object(runner, "sleep", wraps=runner.sleep) as sleep:
                     result = runner.run([name, "师门任务"])
                 self.assertEqual(result["reason"], "completed")
-                expected = (10, 18) if name == "宝图任务" else (8, 15)
-                uniform.assert_called_once_with(*expected)
-                self.assertIn(unittest.mock.call(15), sleep.call_args_list)
-                self.assertEqual(stable.call_count, 6)
+                uniform.assert_not_called()
+                self.assertNotIn(unittest.mock.call(15), sleep.call_args_list)
+                self.assertEqual(stable.call_count, 5)
 
     def test_stop_during_task_interval_prevents_next_pickup(self):
         stopped = []
@@ -524,23 +522,16 @@ class DailyRunnerTests(unittest.TestCase):
                          ["list", "list", "dialog", "end", "five_end", "activity"])
         self.assertEqual(self.session.active, "guild")
 
-    def test_stop_during_reward_interval_prevents_next_task(self):
-        deadline = []
-        self.runner.should_stop = lambda: bool(deadline) and self.clock.now >= deadline[0]
-        original_sleep = self.runner.sleep
-        def sleep(seconds):
-            nonlocal deadline
-            if seconds == 8:
-                deadline = [self.clock.now + 1]
-            original_sleep(seconds)
-        def delay(low, high):
-            return 8 if (low, high) == (8, 15) else 0.25
-        with patch.object(self.runner, "sleep", side_effect=sleep), \
-                patch("daily_tasks.random.uniform", side_effect=delay):
+    def test_quick_completion_continues_to_next_pickup_without_task_interval(self):
+        with patch.object(self.runner, "pickup", side_effect=DailyStopped) as pickup, \
+                patch("daily_tasks.random.uniform", return_value=.4) as uniform:
             result = self.runner.run(LEGACY_TASKS)
         self.assertEqual(result["reason"], "stopped")
         self.assertEqual([scene for scene, _, _ in self.session.clicks], ["list"])
         self.assertEqual(self.session.list_name, "after_arena")
+        pickup.assert_called_once()
+        self.assertEqual(pickup.call_args.args[1].name, "帮派任务")
+        self.assertTrue(all(call.args == (.3, 1.) for call in uniform.call_args_list))
 
     def test_resumed_task_completion_waits_before_next_daily(self):
         with patch.object(self.runner, "read", return_value=view("guild_active")), \
@@ -553,7 +544,7 @@ class DailyRunnerTests(unittest.TestCase):
             result = self.runner.run(["帮派任务", "师门任务"])
         self.assertEqual(result["reason"], "completed")
         wait.assert_called_once_with("帮派任务")
-        uniform.assert_called_once_with(10, 180)
+        uniform.assert_called_once_with(10, 120)
         self.assertAlmostEqual(self.clock.now, 10, delta=0.002)
         tap.assert_not_called()
 
@@ -925,8 +916,10 @@ class DailyRunnerTests(unittest.TestCase):
                 current.frame[98:120, 424:467] = (180, 200, 50)
             return current
 
-        with patch.object(self.session, "current_view", side_effect=current_view):
+        with patch.object(self.session, "current_view", side_effect=current_view), \
+                patch("arena_talisman.use_arena_talisman", return_value=False) as pouch:
             result = self.runner.run(["卓越竞技场", "师门任务"])
+        pouch.assert_called_once()
         self.assertEqual(result["reason"], "needs_attention")
         self.assertEqual(result["completed"], ["师门任务"])
         self.assertEqual(result["pending"], ["卓越竞技场"])

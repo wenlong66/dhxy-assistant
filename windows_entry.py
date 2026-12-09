@@ -1,5 +1,7 @@
 """Windows bundle entry and offline smoke check; never connects to a device."""
 import json
+import multiprocessing
+import ssl
 import struct
 import sys
 import tempfile
@@ -14,10 +16,13 @@ def self_test(report_path):
         from gui_app import MainWindow
         from gui_backend import local_settings
         from maa_adapter import ROOT, load_config, load_maa, wait_job
-        from quiz_core import QuizStore
+        from quiz_core import QuizStore, create_api_ssl_context
         from quiz_vision import Layout
         from setup_ocr import verify_models
 
+        context = create_api_ssl_context()
+        if context.verify_mode != ssl.CERT_REQUIRED or not context.check_hostname:
+            raise RuntimeError("AI HTTPS certificate or hostname verification is disabled")
         cfg = load_config()
         verify_models(cfg["resource_dir"] / "model/ocr")
         Layout.load(cfg["layout"])
@@ -54,7 +59,7 @@ def self_test(report_path):
             if app.exec() != 0 or window.worker.thread.is_alive():
                 raise RuntimeError("GUI did not shut down cleanly")
         report = {"ok": True, "bits": struct.calcsize("P") * 8, "root": str(ROOT),
-                  "checks": ["models", "layouts", "maa_native_resource", "config_io", "sqlite", "gui"],
+                  "checks": ["system_tls", "models", "layouts", "maa_native_resource", "config_io", "sqlite", "gui"],
                   "device_connected": False}
     except Exception:
         report = {"ok": False, "error": traceback.format_exc()}
@@ -63,6 +68,7 @@ def self_test(report_path):
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     if len(sys.argv) == 3 and sys.argv[1] == "--self-test":
         raise SystemExit(self_test(sys.argv[2]))
     from gui_app import main

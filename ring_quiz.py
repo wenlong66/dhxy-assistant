@@ -189,7 +189,7 @@ class UnifiedQuizReader:
         self.popup.confirm_retry()
 
     def read(self):
-        frame, captured, fields, _ = self.dali.inspect()
+        frame, captured, fields, _ = self.dali.inspect(fast_reject=True)
         try:
             return self.dali.parse(fields, (frame.shape[1], frame.shape[0]), captured, frame)
         except QuestionReadError:

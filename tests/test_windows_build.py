@@ -30,6 +30,15 @@ class WindowsBuildTests(unittest.TestCase):
             self.assertEqual(cfg["database"], root / "data/quiz.sqlite3")
             self.assertEqual(cfg["runtime_dir"], root / "data/maa")
 
+    def test_source_and_bundle_entries_enable_windows_child_process_bootstrap(self):
+        for name in ("gui_app.py", "windows_entry.py"):
+            with self.subTest(entry=name), \
+                    patch("multiprocessing.freeze_support", side_effect=SystemExit(23)) as bootstrap:
+                with self.assertRaises(SystemExit) as raised:
+                    runpy.run_path(str(build_windows.ROOT / name), run_name="__main__")
+                self.assertEqual(raised.exception.code, 23)
+                bootstrap.assert_called_once_with()
+
     def test_release_copies_only_allowlisted_files_not_private_data(self):
         with tempfile.TemporaryDirectory() as tmp:
             source, target = Path(tmp) / "source", Path(tmp) / "release"
@@ -42,6 +51,35 @@ class WindowsBuildTests(unittest.TestCase):
                 build_windows.copy_release_files(target)
             actual = {p.relative_to(target).as_posix() for p in target.rglob("*") if p.is_file()}
             self.assertEqual(actual, set(build_windows.RELEASE_FILES))
+
+    def test_pet_battle_calibration_is_in_portable_allowlist(self):
+        paths = {f"assets/pet_battle/{name}.png" for name in ("auto", "close", "victory", "broom_return")}
+        self.assertTrue(paths <= set(build_windows.RELEASE_FILES))
+        self.assertTrue(all((build_windows.ROOT / path).is_file() for path in paths))
+
+    def test_wuyao_calibration_is_in_portable_allowlist(self):
+        paths = {f"assets/wuyao/{name}.png" for name in ("active", "skill", "skill_choice", "victory")}
+        paths = paths | {"assets/pet_battle/auto.png"}
+        self.assertTrue(paths <= set(build_windows.RELEASE_FILES))
+        self.assertTrue(all((build_windows.ROOT / path).is_file() for path in paths))
+
+    def test_activity_popup_calibration_is_in_portable_allowlist(self):
+        paths = {"assets/activity_popup/header.png", "assets/activity_popup/close.png"}
+        self.assertTrue(paths <= set(build_windows.RELEASE_FILES))
+        self.assertTrue(all((build_windows.ROOT / path).is_file() for path in paths))
+
+    def test_arena_talisman_calibration_is_in_portable_allowlist(self):
+        paths = {f"assets/arena_talisman/{name}.png" for name in ("purse", "arena_mark", "close")}
+        self.assertTrue(paths <= set(build_windows.RELEASE_FILES))
+        self.assertTrue(all((build_windows.ROOT / path).is_file() for path in paths))
+
+    def test_native_ai_certificate_dependency_is_declared_for_windows_releases(self):
+        self.assertIn("truststore", build_windows.DEPENDENCIES)
+        requirements = (build_windows.ROOT / "requirements-device.txt").read_text(encoding="utf-8")
+        self.assertIn('truststore>=0.10.5,<1; sys_platform == "win32"', requirements)
+        entry = (build_windows.ROOT / "windows_entry.py").read_text(encoding="utf-8")
+        self.assertIn("create_api_ssl_context()", entry)
+        self.assertIn('"system_tls"', entry)
 
     def test_missing_vc_runtime_is_rejected_before_zip(self):
         with tempfile.TemporaryDirectory() as tmp:

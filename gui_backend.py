@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import io
 import json
+import math
 import os
 import re
 import sqlite3
@@ -17,17 +18,43 @@ from pathlib import Path
 from typing import Any, Callable
 
 from maa_adapter import ROOT, MaaSession, load_config, save_image
-from quiz_core import OpenAIProvider, QuizError, QuizStore
+from quiz_core import OpenAIProvider, QuizError, QuizStore, normalize_api_base_url
 from quiz_vision import INPUT_PAUSE_SECONDS, DeviceLock, Layout, ReadError, answer_once, read_for_answer, write_json
 from exam_quiz import ExamQuizReader
 from exam_tasks import ExamRunner
-from daily_tasks import DEFAULT_TASK_INTERVAL_MAX_SECONDS, DailyRunner
+from daily_tasks import DEFAULT_TASK_INTERVAL_MAX_SECONDS, DailyRunner, DailyStopped
 from ring_tasks import RingRunner
+from wuyao_tasks import WuyaoRunner
 from ring_quiz import UnifiedQuizReader
 
 LOCAL_CONFIG = ROOT / "config/local.json"
 USER_SETTINGS = ("adb_path", "address", "account_scope", "layout")
 LOCAL_AI_CONFIG = ROOT / "config/ai.local.json"
+AUTO_ANSWER_INPUT_PAUSE_SECONDS = (0.1, 0.3)
+AUTO_ANSWER_POLL_SECONDS = 0.1
+QUIZ_PAUSE_MAX_SECONDS = 5.0
+QUIZ_POLL_MIN_SECONDS = .05
+QUIZ_POLL_MAX_SECONDS = 2.0
+
+
+def validate_quiz_pacing(input_pause_seconds, poll_seconds):
+    if (not isinstance(input_pause_seconds, (tuple, list)) or len(input_pause_seconds) != 2
+            or any(isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value)
+                   for value in input_pause_seconds)
+            or not 0 <= input_pause_seconds[0] <= input_pause_seconds[1] <= QUIZ_PAUSE_MAX_SECONDS):
+        raise QuizError("答题等待须满足 0 ≤ 最小值 ≤ 最大值 ≤ 5 秒。")
+    if (isinstance(poll_seconds, bool) or not isinstance(poll_seconds, (int, float)) or not math.isfinite(poll_seconds)
+            or not QUIZ_POLL_MIN_SECONDS <= poll_seconds <= QUIZ_POLL_MAX_SECONDS):
+        raise QuizError("新题检查间隔须为 0.05–2 秒。")
+    return tuple(float(value) for value in input_pause_seconds), float(poll_seconds)
+
+
+def _wait_quiz_poll(seconds, should_stop):
+    remaining = seconds
+    while remaining > 0 and not should_stop():
+        interval = min(AUTO_ANSWER_POLL_SECONDS, remaining)
+        time.sleep(interval)
+        remaining -= interval
 
 
 def ai_settings() -> dict[str, str]:
@@ -37,10 +64,12 @@ def ai_settings() -> dict[str, str]:
         data = json.loads(LOCAL_AI_CONFIG.read_text(encoding="utf-8-sig"))
     except (OSError, ValueError):
         raise QuizError("无法读取 config/ai.local.json，请检查文件权限及 JSON 格式。") from None
-    if (not isinstance(data, dict) or set(data) != {"model", "api_key"}
+    if (not isinstance(data, dict) or not {"model", "api_key"} <= set(data)
+            or set(data) - {"model", "api_key", "base_url"}
             or any(not isinstance(v, str) or not v.strip() for v in data.values())):
-        raise QuizError("config/ai.local.json 必须包含非空字符串 model 和 api_key。")
-    return {name: value.strip() for name, value in data.items()}
+        raise QuizError("config/ai.local.json 必须包含非空字符串 model、api_key；可选 base_url 也必须是非空字符串。")
+    return {name: normalize_api_base_url(value) if name == "base_url" else value.strip()
+            for name, value in data.items()}
 
 
 def local_settings() -> dict[str, str]:
@@ -119,6 +148,7 @@ class DeviceBackend:
         self.cfg: dict[str, Any] | None = None
         self.lock: DeviceLock | None = None
         self.connected_address: str = ""
+        self.on_device_lock = None
 
     def _config(self):
         return load_config(LOCAL_CONFIG if LOCAL_CONFIG.exists() else None)
@@ -138,6 +168,8 @@ class DeviceBackend:
             raise QuizError("Already connected. Disconnect before changing devices.")
         cfg = self._config()
         lock = DeviceLock(cfg["database"].with_suffix(".device.lock"))
+        if self.on_device_lock is not None:
+            self.on_device_lock(lock.path)
         lock.__enter__()
         session = None
         try:
@@ -210,11 +242,11 @@ class DeviceBackend:
         UnifiedQuizReader(session, Layout.load(cfg["layout"]), cfg["account_scope"]).read()
         return {"matched": True, "pipeline": "CalibratedQuizLayout"}
 
-    def answer(self, *, use_ai=False, model="", api_key="", execute=False,
+    def answer(self, *, use_ai=False, model="", api_key="", base_url=None, execute=False,
                allow_trial=False, layout_confirmed=False, max_daily_calls=30,
                random_answer=False, should_stop: Callable[[], bool] | None = None,
                expected_view_token=None, random_percentage=0, reader=None, initial_observation=None,
-               input_pause_seconds=INPUT_PAUSE_SECONDS) -> dict:
+               input_pause_seconds=INPUT_PAUSE_SECONDS, overlap_input_pause=False) -> dict:
         session, cfg = self._need_session()
         percentage = 100 if random_answer else random_percentage
         use_ai = use_ai and percentage != 100
@@ -227,7 +259,7 @@ class DeviceBackend:
         session.execute = bool(execute)
         store = QuizStore(cfg["database"])
         try:
-            provider = OpenAIProvider(model=model, api_key=api_key or None) if use_ai else None
+            provider = OpenAIProvider(model=model, api_key=api_key or None, base_url=base_url) if use_ai else None
             if reader is None:
                 reader = UnifiedQuizReader(session, Layout.load(cfg["layout"]), cfg["account_scope"])
             return answer_once(reader, session, store, provider=provider, execute=execute,
@@ -236,15 +268,29 @@ class DeviceBackend:
                                random_percentage=percentage,
                                receipt_dir=cfg["runtime_dir"] / "receipts",
                                should_stop=should_stop, expected_view_token=expected_view_token,
-                               initial_observation=initial_observation, input_pause_seconds=input_pause_seconds)
+                               initial_observation=initial_observation, input_pause_seconds=input_pause_seconds,
+                               overlap_input_pause=overlap_input_pause)
         finally:
             session.execute = False
             store.close()
 
-    def auto_answer(self, *, should_stop: Callable[[], bool], on_result=None, **options) -> dict:
+    def auto_answer(self, *, should_stop: Callable[[], bool], on_result=None,
+                    input_pause_seconds=AUTO_ANSWER_INPUT_PAUSE_SECONDS, poll_seconds=AUTO_ANSWER_POLL_SECONDS,
+                    **options) -> dict:
+        input_pause_seconds, poll_seconds = validate_quiz_pacing(input_pause_seconds, poll_seconds)
         session, cfg = self._need_session()
+        session.execute = True
+        try:
+            runner = DailyRunner(session, cfg["runtime_dir"], should_stop)
+            runner.folder = cfg["runtime_dir"] / "activity_popup"
+            runner.start_view()
+        except DailyStopped:
+            return {"submitted": 0, "reason": "stopped"}
+        finally:
+            session.execute = False
         # The automatic reader validates the scene and layout before authorizing a click.
         options = {**options, "execute": True, "layout_confirmed": True,
+                   "input_pause_seconds": input_pause_seconds, "overlap_input_pause": True,
                    "random_percentage": 100 if options.get("random_answer", False) else options.get("random_percentage", 0),
                    "use_ai": options.get("use_ai", False) and not options.get("random_answer", False)}
         reader = UnifiedQuizReader(session, Layout.load(cfg["layout"]), cfg["account_scope"])
@@ -259,7 +305,7 @@ class DeviceBackend:
                 observation = read_for_answer(reader)
             except QuizError as exc:
                 last_error = str(exc)
-                time.sleep(0.5)
+                _wait_quiz_poll(poll_seconds, should_stop)
                 continue
             match = re.match(r"^第\s*(\d+)\s*/\s*(\d+)\s*题", observation.question.stem)
             if match is None:
@@ -278,7 +324,7 @@ class DeviceBackend:
                 if number == last_number:
                     if observation.question.view_token != last_view:
                         raise QuizError("同一题号的题目内容发生变化，自动答题已暂停。")
-                    time.sleep(0.5)
+                    _wait_quiz_poll(poll_seconds, should_stop)
                     continue
             try:
                 result = self.answer(should_stop=should_stop, reader=reader,
@@ -286,7 +332,7 @@ class DeviceBackend:
                                      initial_observation=observation, **options)
             except ReadError as exc:
                 last_error = str(exc)
-                time.sleep(0.5)
+                _wait_quiz_poll(poll_seconds, should_stop)
                 continue
             except QuizError:
                 if should_stop():
@@ -312,7 +358,12 @@ class DeviceBackend:
         view = runner.read()
         result = {"valid": False, "png": preview_png(view.frame), "diagnostics": str(runner.folder)}
         try:
-            cards = view.cards()
+            if view.activity_panel and not view.sweep_panel:
+                from daily_welfare import donation_card, donation_visible
+                from pet_battle import battle_card
+                cards = [donation_card(view)] if donation_visible(view) else [battle_card(view)]
+            else:
+                cards = view.cards()
             result.update(valid=True, cards=[asdict(c) for c in cards],
                           sweep_available=any(c.action == "立即完成" and not c.done for c in cards))
         except QuizError as exc:
@@ -322,11 +373,14 @@ class DeviceBackend:
 
     def auto_daily(self, *, selected, should_stop, on_result=None,
                    task_interval_max=DEFAULT_TASK_INTERVAL_MAX_SECONDS, random_percentage=0,
-                   use_ai=False, model="", api_key="", max_daily_calls=30) -> dict:
+                   use_ai=False, model="", api_key="", base_url=None, max_daily_calls=30,
+                   input_pause_seconds=AUTO_ANSWER_INPUT_PAUSE_SECONDS, poll_seconds=AUTO_ANSWER_POLL_SECONDS) -> dict:
+        input_pause_seconds, poll_seconds = validate_quiz_pacing(input_pause_seconds, poll_seconds)
         session, cfg = self._need_session()
         def answer_quiz(progress):
             result = self.auto_answer(random_percentage=random_percentage, use_ai=use_ai, model=model, api_key=api_key,
-                                      max_daily_calls=max_daily_calls, allow_trial=use_ai,
+                                      base_url=base_url, max_daily_calls=max_daily_calls, allow_trial=use_ai,
+                                      input_pause_seconds=input_pause_seconds, poll_seconds=poll_seconds,
                                       should_stop=should_stop, on_result=progress)
             session.execute = True
             return result
@@ -337,8 +391,11 @@ class DeviceBackend:
         finally:
             session.execute = False
 
-    def auto_ring(self, *, should_stop, on_result=None, use_ai=False, model="", api_key="",
-                  random_answer=False, allow_trial=False, max_daily_calls=30, random_percentage=0) -> dict:
+    def auto_ring(self, *, should_stop, on_result=None, use_ai=False, model="", api_key="", base_url=None,
+                  random_answer=False, allow_trial=False, max_daily_calls=30, random_percentage=0,
+                  input_pause_seconds=INPUT_PAUSE_SECONDS, poll_seconds=None) -> dict:
+        input_pause_seconds, _ = validate_quiz_pacing(
+            input_pause_seconds, AUTO_ANSWER_POLL_SECONDS if poll_seconds is None else poll_seconds)
         session, cfg = self._need_session()
         reader = UnifiedQuizReader(session, Layout.load(cfg["layout"]), cfg["account_scope"])
         retry_pending = False
@@ -367,9 +424,10 @@ class DeviceBackend:
                         store.close()
                 result = self.answer(execute=True, layout_confirmed=True, should_stop=should_stop, reader=reader,
                                      expected_view_token=expected, initial_observation=observation,
-                                     random_answer=random_answer,
+                                     random_answer=random_answer, overlap_input_pause=True,
+                                     input_pause_seconds=input_pause_seconds,
                                      random_percentage=random_percentage, use_ai=use_ai, model=model,
-                                     api_key=api_key, allow_trial=allow_trial, max_daily_calls=max_daily_calls)
+                                     api_key=api_key, base_url=base_url, allow_trial=allow_trial, max_daily_calls=max_daily_calls)
                 retry_pending = False
                 return result
             finally:
@@ -385,11 +443,11 @@ class DeviceBackend:
         session.execute = True
         try:
             return RingRunner(session, cfg["runtime_dir"], should_stop, on_result,
-                              answer_quiz=answer_quiz, on_quiz_retry=confirm_retry).run()
+                              answer_quiz=answer_quiz, on_quiz_retry=confirm_retry, quiz_poll_seconds=poll_seconds).run()
         finally:
             session.execute = False
 
-    def auto_exam(self, *, should_stop, on_result=None, use_ai=False, model="", api_key="",
+    def auto_exam(self, *, should_stop, on_result=None, use_ai=False, model="", api_key="", base_url=None,
                   random_answer=False, allow_trial=False, max_daily_calls=30, random_percentage=0) -> dict:
         session, cfg = self._need_session()
         reader = ExamQuizReader(session, cfg["account_scope"])
@@ -400,7 +458,7 @@ class DeviceBackend:
                                    expected_view_token=observation.question.view_token,
                                    initial_observation=observation, input_pause_seconds=(0, 0),
                                    random_answer=random_answer, random_percentage=random_percentage,
-                                   use_ai=use_ai, model=model, api_key=api_key,
+                                   use_ai=use_ai, model=model, api_key=api_key, base_url=base_url,
                                    allow_trial=allow_trial, max_daily_calls=max_daily_calls)
             finally:
                 session.execute = True
@@ -409,6 +467,16 @@ class DeviceBackend:
         try:
             return ExamRunner(session, cfg["runtime_dir"], should_stop, on_result,
                               quiz_reader=reader, answer_quiz=answer_quiz).run()
+        finally:
+            session.execute = False
+
+    def auto_wuyao(self, *, should_stop, on_result=None) -> dict:
+        session, cfg = self._need_session()
+        runner = WuyaoRunner(session, cfg["runtime_dir"], should_stop, on_result)
+        runner.folder = cfg["runtime_dir"] / "wuyao"
+        session.execute = True
+        try:
+            return runner.run()
         finally:
             session.execute = False
 

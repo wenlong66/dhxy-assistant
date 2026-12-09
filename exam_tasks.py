@@ -41,10 +41,11 @@ def expand_exam(view):
     if not view.activity_panel or view.sweep_panel or "乡试" in view.text(TABLE):
         raise QuizError("未确认普通活动页中折叠的科举卡片，未点击。")
     x, y, _, _ = view.find("科举", TABLE)
-    if not 250 <= x < 480 or y + 50 > 340:
+    left = 250 if x < 480 else 483
+    if not left <= x < left + 228 or y + 50 > 340:
         raise QuizError("科举卡片不在已校准位置，未点击。")
-    # shortcut: the supplied collapsed card has its expand arrow on the right; recalibrate if redesigned.
-    return (430, y + 28, 28, 20)
+    # shortcut: both calibrated card columns share this relative arrow position; recalibrate if redesigned.
+    return (left + 180, y + 28, 28, 20)
 
 
 def township_card(view):
@@ -166,7 +167,7 @@ class ExamRunner(DailyRunner):
 
     def run(self):
         try:
-            if self.prepare_exam(self.read()) is None:
+            if self.prepare_exam(self.start_view()) is None:
                 result = {"reason": "needs_attention", "submitted": 0,
                           "message": "活动列表显示乡试日次数1/1；不重复领取，请手动核对成绩及省试资格。"}
             else:

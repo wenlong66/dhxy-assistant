@@ -242,6 +242,50 @@ class ExamRunnerTests(unittest.TestCase):
         with self.assertRaises(QuizError):
             agree_notice(view(("乡试考生须知", (330, 73, 155, 25)), ("同意", (530, 351, 50, 22))))
 
+    def test_actual_right_column_card_expands_before_township_pickup(self):
+        replay = json.loads((FIXTURES / "exam_entry_ocr.json").read_text(encoding="utf-8"))
+        collapsed = DailyView(np.zeros((470, 834, 3), dtype=np.uint8),
+                              [TextBlock(b["text"], b["score"], tuple(b["box"])) for b in replay["blocks"]])
+        expanded = activity(("科举", (493, 113, 38, 17)), ("乡试", (260, 192, 38, 17)),
+                            ("日次数：0/1", (315, 216, 85, 17)), ("前往", (430, 225, 30, 17)))
+        dialog = npc()
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self.runner(tmp)
+            runner.sleep = MagicMock()
+            runner.read = MagicMock(side_effect=[collapsed, expanded, expanded, dialog])
+            self.assertIs(runner.open_exam(collapsed), dialog)
+            self.assertEqual(runner.session.click.call_count, 2)
+            x, y = runner.session.click.call_args_list[0].args
+            self.assertTrue(663 < x < 691)
+            self.assertTrue(218 < y < 239)
+            x, y = runner.session.click.call_args_list[1].args
+            self.assertTrue(430 < x < 460)
+            self.assertTrue(225 < y < 242)
+
+    def test_expand_relocates_arrow_when_card_changes_column(self):
+        for old_x, new_x, target_left in ((260, 493, 663), (493, 260, 430)):
+            with self.subTest(old_x=old_x, new_x=new_x), tempfile.TemporaryDirectory() as tmp:
+                runner = self.runner(tmp)
+                runner.sleep = MagicMock()
+                initial = activity(("科举", (old_x, 192, 38, 17)))
+                runner.read = MagicMock(return_value=activity(("科举", (new_x, 192, 38, 17))))
+                runner.tap_target(initial, expand_exam)
+                x, y = runner.session.click.call_args.args
+                self.assertTrue(target_left < x < target_left + 28)
+                self.assertTrue(220 < y < 240)
+
+    def test_expand_rejects_ambiguous_card_or_already_expanded_page(self):
+        pages = (activity(("科举", (260, 192, 38, 17)), ("科举", (493, 192, 38, 17))),
+                 activity(("科举", (493, 113, 38, 17)), ("乡试", (260, 192, 38, 17))))
+        with tempfile.TemporaryDirectory() as tmp:
+            for page in pages:
+                with self.subTest(blocks=page.blocks):
+                    runner = self.runner(tmp)
+                    runner.sleep = MagicMock()
+                    with self.assertRaises(QuizError):
+                        runner.tap_target(page, expand_exam)
+                    runner.session.click.assert_not_called()
+
     def test_navigation_refreshes_target_after_pause_and_keeps_bounds(self):
         with tempfile.TemporaryDirectory() as tmp:
             runner = self.runner(tmp)
@@ -368,11 +412,13 @@ class ExamBackendTests(unittest.TestCase):
             with patch("gui_backend.ExamRunner") as factory, patch.object(backend, "answer", return_value={"click_sent": True}) as answer:
                 factory.return_value.run.side_effect = lambda: factory.call_args.kwargs["answer_quiz"](observation)
                 backend.auto_exam(should_stop=lambda: False, random_percentage=40, use_ai=True,
-                                  model="test-model", api_key="test-only", allow_trial=True, max_daily_calls=7)
+                                  model="test-model", api_key="test-only", base_url="https://api.example.invalid/v1",
+                                  allow_trial=True, max_daily_calls=7)
                 self.assertEqual(answer.call_args.kwargs["input_pause_seconds"], (0, 0))
                 self.assertEqual(answer.call_args.kwargs["random_percentage"], 40)
                 self.assertTrue(answer.call_args.kwargs["use_ai"])
                 self.assertEqual(answer.call_args.kwargs["max_daily_calls"], 7)
+                self.assertEqual(answer.call_args.kwargs["base_url"], "https://api.example.invalid/v1")
                 self.assertIs(answer.call_args.kwargs["initial_observation"], observation)
                 self.assertFalse(reader.session.execute)
                 factory.return_value.run.side_effect = QuizError("failure")

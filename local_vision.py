@@ -15,6 +15,9 @@ import numpy as np
 
 from quiz_core import QuizError
 
+TEMPLATE_MIN_SIMILARITY = .85
+TEMPLATE_MAX_PIXEL_DIFFERENCE = 20
+
 
 @dataclass(frozen=True)
 class VisionOptions:
@@ -97,6 +100,25 @@ def scaled_roi(roi, width, height, reference=(834, 470), padding=0):
     if x2 <= x1 or y2 <= y1:
         raise QuizError("Recognition rectangle has no pixels.")
     return x1, y1, x2 - x1, y2 - y1
+
+
+def template_matches(frame, expected, roi):
+    if (expected.ndim != 3 or expected.shape[2] != 3 or min(expected.shape[:2]) <= 0
+            or len(roi) != 4 or any(type(v) is not int for v in roi)):
+        raise QuizError("Invalid calibration image or rectangle.")
+    x, y, w, h = roi
+    if min(x, y) < 0 or min(w, h) <= 0 or x + w > frame.shape[1] or y + h > frame.shape[0]:
+        raise QuizError("Calibration rectangle is outside screenshot.")
+    pixels = frame[y:y + h, x:x + w]
+    ys = np.minimum((np.arange(expected.shape[0]) + .5) * h / expected.shape[0], h - 1).astype(int)
+    xs = np.minimum((np.arange(expected.shape[1]) + .5) * w / expected.shape[1], w - 1).astype(int)
+    sampled = pixels[ys[:, None], xs].astype(float)
+    expected = expected.astype(float)
+    before = expected - expected.mean(axis=(0, 1))
+    after = sampled - sampled.mean(axis=(0, 1))
+    norm = float(np.linalg.norm(before) * np.linalg.norm(after))
+    return (norm > 0 and float((before * after).sum() / norm) >= TEMPLATE_MIN_SIMILARITY
+            and float(np.abs(sampled - expected).mean()) <= TEMPLATE_MAX_PIXEL_DIFFERENCE)
 
 
 def contains(outer, inner):

@@ -13,7 +13,8 @@ from local_vision import RegionOCR, VisionMetrics, VisionOptions, contains, scal
 from quiz_core import QuizError, normalize
 from quiz_vision import INPUT_PAUSE_SECONDS, TextBlock, join_blocks, random_click_point, write_json
 
-TOTALS = {"帮派任务": 20, "五环任务": 1, "师门任务": 20, "宝图任务": 15, "卓越竞技场": 3, "大理寺答题": 10}
+TOTALS = {"帮派任务": 20, "五环任务": 1, "师门任务": 20, "宝图任务": 15, "卓越竞技场": 3, "大理寺答题": 10,
+          "召唤兽比斗：单人": 3}
 WAIT_SECONDS = {"帮派任务": 420, "五环任务": 180, "师门任务": 540, "宝图任务": 300}
 PICKUPS = {"帮派任务": ("帮派总管", "帮派任务"),
            "五环任务": ("云游大师", "我自己去拯救苍生！"),
@@ -24,8 +25,8 @@ TABLE = (250, 58, 462, 282)
 DIALOG = (530, 160, 280, 300)
 TRACKER = (677, 104, 151, 104)
 TASK_INTERVAL_MIN_SECONDS = 10
-DEFAULT_TASK_INTERVAL_MAX_SECONDS = 180
-REWARD_INTERVAL_SECONDS = (8, 15)
+DEFAULT_TASK_INTERVAL_MAX_SECONDS = 120
+PET_TASK_INTERVAL_MAX_SECONDS = 30
 DALI_PRIORITY_MAX_PENDING = 3
 DIG_RESULT_INFO = (245, 165, 350, 40)
 DIG_RESULT_CONFIRM = (355, 370, 125, 35)
@@ -123,18 +124,26 @@ class DailyView:
                     return name
         return None
 
-    def go_button_visible(self, left, top):
+    def go_button(self, left, top):
         x1, x2 = (round(x * self.width / 834) for x in (left + 165, left + 228))
         y1, y2 = (round(y * self.height / 470) for y in (top + 23, top + 72))
         pixels = self.frame[y1:y2, x1:x2]
         blue, green, red = pixels[:, :, 0], pixels[:, :, 1], pixels[:, :, 2]
-        return ((green > 100) & (green > red * 1.25) & (blue > red * 1.1)).mean() > 0.12
+        mask = (green > 100) & (green > red * 1.25) & (blue > red * 1.1)
+        if mask.mean() <= 0.12:
+            return None
+        rows, columns = mask.nonzero()
+        x, y = x1 + int(columns.min()), y1 + int(rows.min())
+        w, h = int(columns.max() - columns.min() + 1), int(rows.max() - rows.min() + 1)
+        return x * 834 / self.width, y * 470 / self.height, w * 834 / self.width, h * 470 / self.height
 
-    def cards(self):
+    def cards(self, *, allow_teal_go=False):
         if not self.sweep_panel or self.dig_popup:
             raise QuizError("请打开活动 → 日常 → 右下角金扫帚任务列表。")
         cards = []
         for name, total in TOTALS.items():
+            if name == "召唤兽比斗：单人":
+                continue  # This task uses the ordinary activity page, not the broom list.
             if name == "大理寺答题" and not any(compact(b.text).rstrip("!！") == name for b in self.inside(TABLE)):
                 continue
             title = self.find(name, TABLE)
@@ -154,10 +163,12 @@ class DailyView:
             if name == "卓越竞技场" and not is_sweep:
                 cards.append((title[1], left, Card(name, current, total, "仅金扫帚", None)))
                 continue
-            if len(buttons) > 1 or (not buttons and self.go_button_visible(left, title[1])):
+            teal_button = self.go_button(left, title[1]) if not buttons else None
+            if (len(buttons) > 1 or (teal_button is not None and not allow_teal_go)
+                    or (allow_teal_go and current != total and not button and teal_button is None)):
                 raise QuizError(f"{name}的领取/扫帚按钮无法确认，已暂停。")
-            action = "立即完成" if is_sweep else "前往" if button else ""
-            cards.append((title[1], left, Card(name, current, total, action, button.box if button else None)))
+            action = "立即完成" if is_sweep else "前往" if button or teal_button is not None else ""
+            cards.append((title[1], left, Card(name, current, total, action, button.box if button else teal_button)))
         return [c for _, _, c in sorted(cards, key=lambda item: (round(item[0] / 40), item[1]))]
 
 
@@ -232,6 +243,8 @@ class DailyRunner:
         self.should_stop = should_stop
         self.on_result = on_result
         self.answer_quiz = answer_quiz
+        self.selected = frozenset()
+        self.treasure_quick_used = False
         self.five_ring_ready = None
         self.view = None
         self._preview_at = float("-inf")
@@ -280,6 +293,10 @@ class DailyRunner:
         self.check_stop()
         return self.view
 
+    def start_view(self):
+        from activity_popup import dismiss_before_task
+        return dismiss_before_task(self, self.read())
+
     def save_metrics(self):
         report = self.metrics.report()
         report.update(mode=self.options.mode, capture_scope="full_device_frame",
@@ -314,7 +331,7 @@ class DailyRunner:
         if getattr(view, "_click_used", False) or (isinstance(view, LocalDailyView) and view.generation != self.reader.generation):
             raise QuizError("当前画面已执行过点击或失效，必须重新截图。")
 
-    def tap(self, view, box, *, urgent=False):
+    def tap(self, view, box, *, urgent=False, locate=None):
         self.check_stop()
         self._check_tap_view(view)
         if box is None or len(box) != 4 or any(not math.isfinite(v) for v in box):
@@ -326,6 +343,18 @@ class DailyRunner:
         top, bottom = (math.ceil(edge * view.height / 470) for edge in (y, y + h))
         if left >= right or top >= bottom:
             raise QuizError("点击区域没有可用像素，未点击。")
+        if locate is not None:
+            locate(view)
+            self.sleep(random.uniform(*INPUT_PAUSE_SECONDS))
+            self.check_stop()
+            current = self.read()
+            self._check_tap_view(current)
+            if (current.width, current.height) != (view.width, view.height):
+                raise QuizError("画面分辨率已变化，未点击。")
+            fresh_box = locate(current)
+            self.check_stop()
+            self.tap(current, fresh_box, urgent=True)
+            return
         if not urgent:
             self.sleep(random.uniform(*INPUT_PAUSE_SECONDS))
             self._check_tap_view(view)
@@ -340,14 +369,29 @@ class DailyRunner:
             self.reader.invalidate()
         self.check_stop()
 
-    def until(self, predicate, message, timeout=45):
+    def until(self, predicate, message, timeout=45, *, poll_seconds=None):
+        interval = self.options.poll_seconds if poll_seconds is None else poll_seconds
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             view = self.read()
             if predicate(view):
                 return view
-            self.sleep(min(self.options.poll_seconds, max(0, deadline - time.monotonic())))
+            self.sleep(min(interval, max(0, deadline - time.monotonic())))
         raise DailyTimeout(message)
+
+    def dismiss_task_window(self, view):
+        from pet_battle import lobby_target, lobby_visible
+        self.check_stop()
+        if view.activity_panel or view.sweep_panel:
+            return view
+        if not lobby_visible(view):
+            from daily_welfare import DailyWelfare
+            return DailyWelfare(self).dismiss_current(view)
+        def locate(current):
+            return lobby_target(current, close=True)
+        self.emit("检测到遗留的召唤兽比斗匹配页，关闭右上角X后继续原日常任务。")
+        self.tap(view, locate(view), locate=locate)
+        return self.until(lambda v: not lobby_visible(v), "比斗匹配页尚未关闭，未重复点击。", 10)
 
     def dismiss_dig_result(self, view):
         self.check_stop()
@@ -370,7 +414,7 @@ class DailyRunner:
         return self.until(lambda v: not v.dig_result_popup, "挖宝结果弹窗尚未关闭，未重复点击。", 10)
 
     def open_list(self):
-        view = self.read()
+        view = self.dismiss_task_window(self.read())
         if view.dig_popup:
             self.tap(view, view.find("取消", (250, 280, 160, 50)), urgent=True)
             view = self.until(lambda v: not v.dig_popup, "挖宝弹窗尚未关闭。", 10)
@@ -409,7 +453,17 @@ class DailyRunner:
             attempts[stage] += 1
             self.emit(f"正在打开{stage}入口（第 {attempts[stage]}/3 次）。")
             # shortcut: activity/broom/close icons use this 16:9 layout; recalibrate if the UI moves.
-            self.tap(view, box)
+            def locate_entry(current):
+                if current.broom_guide or current.dig_popup or current.dig_result_popup or current.sweep_panel:
+                    raise QuizError("等待期间日常入口页面已变化，未点击。")
+                if stage == "扫帚":
+                    if not current.activity_panel:
+                        raise QuizError("普通活动日常页已变化，未点击扫帚。")
+                elif (current.activity_panel or "日常" not in current.text((680, 78, 60, 28))
+                      or "活动" not in current.text((755, 78, 65, 28))):
+                    raise QuizError("主界面已变化，未点击活动。")
+                return box
+            self.tap(view, box, locate=locate_entry if "召唤兽比斗：单人" in self.selected else None)
             try:
                 view = self.until(lambda v: v.dig_result_popup or v.broom_guide or v.sweep_panel
                                   or (stage == "活动" and v.activity_panel),
@@ -418,7 +472,20 @@ class DailyRunner:
                 view = self.read()
                 self.emit(f"重新检查{stage}入口，未打开时将再次尝试。")
 
+    def list_cards(self, view):
+        if self.treasure_quick_used and view.sweep_panel:
+            title = view.find("宝图任务", TABLE)
+            left = 250 if title[0] < 480 else 483
+            count = re.search(r"(\d+)/(\d+)", view.text((left + 53, title[1] + 23, 113, 22)))
+            if count and int(count[1]) == int(count[2]) == TOTALS["宝图任务"]:
+                return view.cards(allow_teal_go=True)
+        return view.cards()
+
     def stable_list(self):
+        if self.selected == {"召唤兽比斗：单人"}:
+            from pet_battle import PetBattle
+            pet_view, pet_card = PetBattle(self).inspect()
+            return pet_view, [pet_card]
         view = self.open_list()
         deadline = time.monotonic() + 15
         previous = None
@@ -428,7 +495,7 @@ class DailyRunner:
                 view = self.open_list()
                 previous = None
             try:
-                cards = view.cards()
+                cards = self.list_cards(view)
             except QuizError as exc:
                 previous = None
                 last_error = str(exc)
@@ -447,7 +514,18 @@ class DailyRunner:
             raise QuizError(f"{card.name}没有已接入的普通领取流程。")
         if card.name == "大理寺答题" and self.answer_quiz is None:
             raise QuizError("大理寺答题处理不可用，未点击领取。")
-        self.tap(view, card.button)
+        def locate(current):
+            if current is view:
+                return card.button
+            fresh = next((c for c in self.list_cards(current) if c.name == card.name), None)
+            if fresh is None or fresh.done or fresh.action != "前往" or fresh.current != card.current:
+                raise QuizError(f"{card.name}的状态或前往按钮已变化，未点击。")
+            return fresh.button
+        if self.treasure_quick_used:
+            self.tap(view, card.button, locate=locate)
+        else:
+            self.tap(view, card.button)
+        self.treasure_quick_used = False
         npc, option = PICKUPS[card.name]
         if card.name == "宝图任务":
             npc = "店小"  # The supplied screenshot's OCR omits the final 二.
@@ -466,6 +544,7 @@ class DailyRunner:
             if card.name == "宝图任务" and compact(document_option) in view.text(DIALOG):
                 self.emit("优先选择宝图任务（文牒通关），随后核对是否直接完成。")
                 self.tap(view, view.find(document_option, DIALOG))
+                self.treasure_quick_used = True
                 return True
             self.tap(view, view.find(dialog_option(view), DIALOG))
             if card.name == "大理寺答题":
@@ -525,40 +604,79 @@ class DailyRunner:
 
     def run(self, selected):
         selected = set(selected)
-        if not selected or selected - TOTALS.keys():
+        if not selected or selected - (TOTALS.keys() | {"每日福利"}):
             raise QuizError("请选择已接入的日常任务。")
+        from arena_talisman import ARENA, first_arena, use_arena_talisman
+        self.selected = frozenset(selected - {"每日福利"})
+        self.treasure_quick_used = False
+        welfare_completed = []
+        arena_pouch_checked = False
+        arena_talisman_used = False
         try:
-            view = self.read()
+            view = self.start_view()
             active = view.tracking()
             completed_interval = None
+            broom_cards = []
             if active:
                 if active not in selected:
                     raise QuizError(f"{active}正在执行，请等待完成或勾选该任务后继续。")
                 self.wait_task(active)
                 completed_interval = (TASK_INTERVAL_MIN_SECONDS, self.task_interval_max)
+            if "每日福利" in selected:
+                from daily_welfare import DailyWelfare
+                if DailyWelfare(self).run(completed_interval=completed_interval):
+                    completed_interval = None
+                welfare_completed = ["每日福利"]
+                selected = selected - {"每日福利"}
+                if not selected:
+                    self.save()
+                    return {"reason": "completed", "completed": welfare_completed, "pending": []}
             while True:
                 view, cards = self.stable_list()
-                missing = selected - {c.name for c in cards}
+                cards = [*broom_cards, *cards]
+                if arena_talisman_used:
+                    cards = [Card(c.name, c.current, c.total, "仅金扫帚", None)
+                             if c.name == ARENA and not c.done else c for c in cards]
+                expected = selected - {"召唤兽比斗：单人"} if len(self.selected) > 1 else selected
+                missing = expected - {c.name for c in cards}
                 if missing:
                     raise QuizError(f"未能识别所选日常「{'、'.join(sorted(missing))}」，已暂停，不能据此判断完成。")
                 pending = [c.name for c in cards if c.name in selected and not c.done]
+                arena_entry = first_arena(view, cards, selected) if not arena_pouch_checked else None
+                card = arena_entry or choose_task(cards, selected, five_ring_ready=self.five_ring_ready is True)
+                if (card is None and "召唤兽比斗：单人" in self.selected and len(self.selected) > 1):
+                    broom_cards = cards
+                    self.selected = frozenset({"召唤兽比斗：单人"})
+                    self.emit("其他可执行日常已核对结束，最后检查并执行召唤兽比斗。")
+                    continue
                 if not pending:
                     self.save()
-                    return {"reason": "completed", "completed": [c.name for c in cards if c.name in selected], "pending": []}
-                card = choose_task(cards, selected, five_ring_ready=self.five_ring_ready is True)
+                    return {"reason": "completed", "completed": welfare_completed + [c.name for c in cards if c.name in selected], "pending": []}
                 if card is None:
-                    self.save("竞技场缺少可用扫帚，未执行普通竞技场。")
-                    return {"reason": "needs_attention", "completed": [c.name for c in cards if c.name in selected and c.done],
+                    self.save("竞技场使用假日符后仍未确认完成，未重复消耗。" if arena_talisman_used
+                              else "竞技场缺少可用扫帚，未执行普通竞技场。")
+                    return {"reason": "needs_attention", "completed": welfare_completed + [c.name for c in cards if c.name in selected and c.done],
                             "pending": pending}
                 if completed_interval is not None:
+                    if card.name == "召唤兽比斗：单人":
+                        completed_interval = (completed_interval[0], min(completed_interval[1], PET_TASK_INTERVAL_MAX_SECONDS))
                     delay = random.uniform(*completed_interval)
                     self.emit(f"上一项日常已完成，随机等待 {delay:.1f} 秒后重新核对并执行下一项。")
                     self.sleep(delay)
                     completed_interval = None
                     continue
-                if card.action == "立即完成":
+                if arena_entry is not None:
+                    arena_pouch_checked = True
+                    arena_talisman_used = use_arena_talisman(self, view, arena_entry)
+                    continue
+                if card.name == "召唤兽比斗：单人":
+                    from pet_battle import PetBattle
+                    PetBattle(self).run()
+                elif card.action == "立即完成":
                     self.emit(f"自动使用金扫帚完成{card.name}。")
                     self.tap(view, card.button)
+                    if card.name == "宝图任务":
+                        self.treasure_quick_used = True
                     # Read immediately: the treasure follow-up has a five-second countdown.
                     view = self.read()
                     if view.dig_popup:
@@ -576,8 +694,7 @@ class DailyRunner:
                             raise QuizError(f"{operation}后未确认{card.name}完成，已暂停，未重复执行。")
                     else:
                         self.wait_task(card.name)
-                completed_interval = (REWARD_INTERVAL_SECONDS if card.action == "立即完成" or card.name == "大理寺答题"
-                                      else (TASK_INTERVAL_MIN_SECONDS, self.task_interval_max))
+                        completed_interval = (TASK_INTERVAL_MIN_SECONDS, self.task_interval_max)
         except DailyStopped:
             return {"reason": "stopped"}
         except QuizError as exc:

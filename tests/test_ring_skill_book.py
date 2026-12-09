@@ -267,7 +267,7 @@ class RingSkillBookTests(unittest.TestCase):
             with self.subTest():
                 self.feed(fresh)
                 initial = navigation_view()
-                current, clicked = self.runner.tap_first_ring(initial, ring_tracker(initial))
+                current, clicked = self.runner.tap_ring_tracker(initial, ring_tracker(initial))
                 self.assertIs(current, fresh)
                 self.assertFalse(clicked)
                 self.session.click.assert_not_called()

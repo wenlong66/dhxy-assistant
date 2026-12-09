@@ -25,8 +25,8 @@ AI 默认关闭；如需启用，将 `config/ai.example.json` 复制为 `config/
 1. 复用 `.venv`，不存在时用 `py -3.11` 创建；拒绝 32 位或 ARM64 Python。
 2. 安装 `requirements-build.txt`，校验 OCR 模型；缺失或损坏时调用现有 `setup_ocr.py` 下载并校验。
 3. 运行全部离线测试；失败即停止，不生成 ZIP。
-4. 用 PyInstaller 构建无控制台的目录版，携带 Maa 原生 DLL、Android 辅助工具及 OCR 模型，并检查所需 VC 运行库 DLL 已随包携带。
-5. 从不同工作目录启动成品自检：模型完整性、布局、Maa 原生资源加载、临时配置与 SQLite 读写、GUI 打开与正常退出。**不连接设备、不发送点击、不调用 AI。**
+4. 用 PyInstaller 构建无控制台的目录版，携带 Maa 原生 DLL、Android 辅助工具及 OCR 模型，并检查所需 VC 运行库 DLL 已随包携带。单人比斗还需白名单内 `assets/pet_battle/` 的 `auto.png`、`close.png`、`victory.png`、`broom_return.png` 四张校准裁剪；它们不是完整游戏截图，缺失会导致相关目标无法校验。
+5. 从不同工作目录启动成品自检：系统 TLS 证书上下文（含 `truststore` 依赖、证书与域名校验开启）、模型完整性、布局、Maa 原生资源加载、临时配置与 SQLite 读写、GUI 打开与正常退出。TLS 自检只创建上下文，不发送网络请求。**不连接设备、不发送点击、不调用 AI。**
 6. 在 `dist/DHXY-Assistant-win64-时间戳/` 生成应用目录，同时生成同名 ZIP；每次构建使用新目录，不删除或覆盖旧成品。
 
 构建记录、自检 JSON 和 PyInstaller 警告保存在 `build/windows/时间戳/`。

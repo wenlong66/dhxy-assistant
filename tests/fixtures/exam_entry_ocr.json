@@ -1,0 +1,21 @@
+{
+  "note": "Sanitized native OCR from the failed right-column exam entry diagnostic; only the activity-page anchors and exam card title are retained. Boxes are normalized to the 834x470 reference frame.",
+  "reference_size": [834, 470],
+  "blocks": [
+    {
+      "text": "本日经验",
+      "score": 0.999701,
+      "box": [135.525, 66.84444444444445, 62.55, 13.055555555555555]
+    },
+    {
+      "text": "日常",
+      "score": 0.999922,
+      "box": [727.14375, 95.56666666666666, 22.935, 44.388888888888886]
+    },
+    {
+      "text": "科举",
+      "score": 0.991196,
+      "box": [492.06, 190.0888888888889, 34.4025, 20.88888888888889]
+    }
+  ]
+}

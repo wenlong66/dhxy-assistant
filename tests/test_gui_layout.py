@@ -98,7 +98,7 @@ class GuiLayoutTests(unittest.TestCase):
         from PySide6.QtCore import QPoint
         from PySide6.QtWidgets import (
             QApplication, QCheckBox, QComboBox, QLabel, QLineEdit, QPlainTextEdit,
-            QPushButton, QSpinBox, QWidget,
+            QPushButton, QSpinBox, QDoubleSpinBox, QWidget,
         )
 
         def check_layout(app):
@@ -108,12 +108,14 @@ class GuiLayoutTests(unittest.TestCase):
                 self.assertFalse(window.ai_enabled.isChecked())
                 self.assertFalse(window.result_details_btn.isEnabled())
                 window.ai_enabled.setChecked(True)
-                with patch.object(gui_app, "ai_settings", return_value={"model": "test-model", "api_key": "local-test-key"}):
+                with patch.object(gui_app, "ai_settings", return_value={"model": "test-model", "api_key": "local-test-key",
+                                                                        "base_url": "https://api.example.invalid/v1"}):
                     window.random_percentage.setValue(60)
                     ai_params = window.answer_params(execute=False)
                 self.assertEqual(ai_params["random_percentage"], 40)
                 self.assertTrue(ai_params["use_ai"])
                 self.assertEqual(ai_params["api_key"], "local-test-key")
+                self.assertEqual(ai_params["base_url"], "https://api.example.invalid/v1")
                 with patch.object(gui_app, "ai_settings", return_value={"model": "", "api_key": ""}):
                     with self.assertRaisesRegex(gui_app.QuizError, "ai.local.json"):
                         window.answer_params(execute=False)
@@ -153,15 +155,27 @@ class GuiLayoutTests(unittest.TestCase):
                 with patch.object(window, "run_command") as run:
                     window.start_daily()
                 self.assertEqual(run.call_args.args[0], "auto_daily")
-                self.assertEqual(set(run.call_args.kwargs["selected"]), set(window.daily_checks))
-                self.assertEqual(run.call_args.kwargs["task_interval_max"], 180)
+                self.assertEqual(set(run.call_args.kwargs["selected"]), set(window.daily_checks) - {"每日福利"})
+                self.assertFalse(window.daily_checks["每日福利"].isChecked())
+                window.daily_checks["每日福利"].setChecked(True)
+                with patch.object(window, "run_command") as welfare_run:
+                    window.start_daily()
+                self.assertIn("每日福利", welfare_run.call_args.kwargs["selected"])
+                window.daily_checks["每日福利"].setChecked(False)
+                self.assertEqual(run.call_args.kwargs["task_interval_max"], 120)
                 self.assertEqual(window.daily_interval_max.minimum(), 10)
                 window.daily_interval_max.setValue(90)
                 with patch.object(window, "run_command") as interval_run:
                     window.start_daily()
                 self.assertEqual(interval_run.call_args.kwargs["task_interval_max"], 90)
-                window.daily_interval_max.setValue(180)
+                window.daily_interval_max.setValue(120)
                 self.assertIn("大理寺答题", run.call_args.kwargs["selected"])
+                self.assertIn("召唤兽比斗：单人", run.call_args.kwargs["selected"])
+                window.daily_checks["召唤兽比斗：单人"].setChecked(False)
+                with patch.object(window, "run_command") as pet_run:
+                    window.start_daily()
+                self.assertNotIn("召唤兽比斗：单人", pet_run.call_args.kwargs["selected"])
+                window.daily_checks["召唤兽比斗：单人"].setChecked(True)
                 self.assertIs(window.daily_checks["大理寺答题"], window.dali_check)
                 window.dali_check.setChecked(False)
                 with patch.object(window, "run_command") as run:
@@ -189,6 +203,8 @@ class GuiLayoutTests(unittest.TestCase):
                 self.assertFalse(window.daily_start_btn.isEnabled())
                 self.assertFalse(window.ring_start_btn.isEnabled())
                 self.assertFalse(window.exam_start_btn.isEnabled())
+                self.assertFalse(window.wuyao_start_btn.isEnabled())
+                self.assertFalse(window.auto_wuyao.isChecked())
                 self.assertFalse(window.daily_inspect_btn.isEnabled())
                 self.assertFalse(window.daily_interval_max.isEnabled())
                 self.assertTrue(all(not check.isEnabled() for check in window.daily_checks.values()))
@@ -268,7 +284,7 @@ class GuiLayoutTests(unittest.TestCase):
                         for widget in window.findChildren(QWidget):
                             if widget.isVisible() and isinstance(widget, (
                                 QCheckBox, QComboBox, QLabel, QLineEdit, QPlainTextEdit,
-                                QPushButton, QSpinBox,
+                                QPushButton, QSpinBox, QDoubleSpinBox,
                             )):
                                 with self.subTest(size=(width, height), tab=tab,
                                                   widget=type(widget).__name__):

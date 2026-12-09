@@ -1,24 +1,24 @@
 """Windows desktop UI for DHXY Assistant v0.3.
 
 Run: python gui_app.py (after pip install -r requirements-gui.txt).
-All device/OCR/OpenAI calls are serialized on one background thread.
+All device/OCR/OpenAI calls are serialized in one supervised child process.
 """
 from __future__ import annotations
 
 import json
+import multiprocessing
 import os
 import queue
 import sys
-import threading
 import time
 from datetime import datetime
 from pathlib import Path
 
 try:
-    from PySide6.QtCore import QObject, Qt, Signal, QSize, QUrl
+    from PySide6.QtCore import QObject, Qt, Signal, QSize, QUrl, QSettings, QTimer
     from PySide6.QtGui import QDesktopServices, QPixmap
     from PySide6.QtWidgets import (
-        QApplication, QCheckBox, QComboBox, QDialog, QFormLayout, QFrame, QGridLayout, QGroupBox,
+        QApplication, QCheckBox, QComboBox, QDialog, QDoubleSpinBox, QFormLayout, QFrame, QGridLayout, QGroupBox,
         QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMessageBox, QPushButton,
         QPlainTextEdit, QScrollArea, QSpinBox, QSplitter, QTabWidget,
         QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget, QHeaderView,
@@ -28,8 +28,14 @@ except ImportError:
     raise SystemExit(2)
 
 from daily_tasks import DEFAULT_TASK_INTERVAL_MAX_SECONDS, TASK_INTERVAL_MIN_SECONDS
-from gui_backend import DeviceBackend, LOCAL_CONFIG, ROOT, ai_settings, local_settings, preview_png, save_local_settings
+from device_worker import ProcessDeviceWorker, WorkerControls
+from gui_backend import (
+    AUTO_ANSWER_INPUT_PAUSE_SECONDS, AUTO_ANSWER_POLL_SECONDS, QUIZ_PAUSE_MAX_SECONDS,
+    QUIZ_POLL_MIN_SECONDS, QUIZ_POLL_MAX_SECONDS, LOCAL_AI_CONFIG, LOCAL_CONFIG, ROOT,
+    ai_settings, local_settings, preview_png, save_local_settings, validate_quiz_pacing,
+)
 from quiz_core import QuizError
+from wuyao_tasks import WuyaoSchedule
 
 PREVIEW_INTERVAL_SECONDS = 10
 
@@ -38,66 +44,13 @@ class Bridge(QObject):
     message = Signal(str, object)
 
 
-class DeviceWorker:
-    """The only thread that touches a MaaSession or its resources."""
-
-    def __init__(self, bridge: Bridge, backend_factory=DeviceBackend):
-        self.bridge = bridge
-        self.backend_factory = backend_factory
-        self.queue: queue.Queue[tuple[str, dict]] = queue.Queue()
-        self.cancelled = threading.Event()
-        self.alive = threading.Event()
-        self.alive.set()
-        self.preview_enabled = False
-        self.busy = False
-        self.stop_requested = False
-        self._lock = threading.Lock()
-        self.thread = threading.Thread(target=self._run, daemon=True, name="dhxy-device-worker")
-        self.thread.start()
-
-    def submit(self, command: str, **arguments) -> bool:
-        with self._lock:
-            if self.busy or self.stop_requested or not self.alive.is_set():
-                return False
-            self.busy = True
-            self.cancelled.clear()
-            self.queue.put((command, arguments))
-            return True
-
-    def pause_preview(self):
-        self.preview_enabled = False
-
-    def resume_preview(self):
-        self.preview_enabled = True
-
-    def stop(self):
-        """Cancel the active job without releasing the device or pausing preview."""
-        with self._lock:
-            if not self.busy or self.stop_requested:
-                return
-            self.cancelled.set()
-        self.bridge.message.emit("stop_requested", None)
-
-    def disconnect(self):
-        """Cancel input first, then release the device after the active job returns."""
-        with self._lock:
-            if self.stop_requested:
-                return
-            self.stop_requested = True
-            self.cancelled.set()
-            self.preview_enabled = False
-            # Only one foreground command can be queued. Disconnect afterwards.
-            self.queue.put(("disconnect", {}))
-        self.bridge.message.emit("stop_requested", None)
-
-    def shutdown(self):
-        self.cancelled.set()
-        self.preview_enabled = False
-        self.alive.clear()
-        self.queue.put(("exit", {}))
+class DeviceWorker(WorkerControls):
+    """Serialize device calls inside the supervised device process."""
 
     def _run(self):
         backend = self.backend_factory()
+        if self._is_process_worker:
+            backend.on_device_lock = lambda path: self.bridge.message.emit("device_lock", str(path))
         last_preview = float("-inf")
         last_frame = None
 
@@ -178,7 +131,7 @@ class DeviceWorker:
                             on_result=auto_progress, **args)
                     elif command == "inspect_daily":
                         result = backend.inspect_daily()
-                    elif command in ("auto_daily", "auto_ring", "auto_exam"):
+                    elif command in ("auto_daily", "auto_ring", "auto_exam", "auto_wuyao"):
                         def daily_progress(progress):
                             # Reuse the runner's fresh frame rather than acquiring another.
                             frame = progress.get("frame")
@@ -201,7 +154,7 @@ class DeviceWorker:
                     message = (command, str(exc))
                 finally:
                     with self._lock:
-                        if not self.stop_requested and self.alive.is_set():
+                        if not self._is_process_worker and not self.stop_requested and self.alive.is_set():
                             self.cancelled.clear()
                         self.busy = False
                 # Publish after clearing busy: the UI can re-enable controls immediately.
@@ -226,7 +179,8 @@ class MainWindow(QMainWindow):
         self.resize(1280, 850)
         self.setMinimumSize(1000, 690)
         self.bridge = Bridge()
-        self.worker = DeviceWorker(self.bridge)
+        self.worker = ProcessDeviceWorker(self.bridge)
+        self._closing = False
         self.bridge.message.connect(self.on_event)
         self.connected = False
         self.current_busy = False
@@ -235,8 +189,23 @@ class MainWindow(QMainWindow):
         self.stopping = False
         self.raw_preview: bytes | None = None
         self.last_inspection_valid = False
+        self.wuyao_schedule = WuyaoSchedule()
+        self.wuyao_check_key = None
         self._make_ui()
         self._load_settings()
+        self.ui_settings = QSettings(str(ROOT / "data/gui.ini"), QSettings.Format.IniFormat)
+        auto_connect = self.ui_settings.value("auto_connect", "true", type=str)
+        if self.ui_settings.status() != QSettings.Status.NoError or auto_connect not in ("true", "false"):
+            self.log("自动连接设置读取失败，已关闭自动连接；请检查 data/gui.ini。")
+            auto_connect = "false"
+        self.auto_connect.setChecked(auto_connect == "true")
+        self.auto_connect.toggled.connect(self.save_auto_connect)
+        self._load_quiz_pacing()
+        for spin in (self.quiz_pause_min, self.quiz_pause_max, self.quiz_poll_interval):
+            spin.valueChanged.connect(self.save_quiz_pacing)
+        self.wuyao_timer = QTimer(self)
+        self.wuyao_timer.timeout.connect(self.check_wuyao_time)
+        self.wuyao_timer.start(10000)
         self.log("GUI 已启动。连接后可预览单题、提交一次或启动大理寺自动答题。")
         self._refresh_controls()
 
@@ -269,7 +238,8 @@ class MainWindow(QMainWindow):
         self.device_combo.addItem("尚未扫描设备", None)
         self.scan_btn = make_button("扫描设备", lambda: self.run_command("devices"))
         self.auto_connect = QCheckBox("自动连接")
-        self.auto_connect.setToolTip("扫描后连接选中或已配置的实例；多个实例无法确定时请手动选择并连接。")
+        self.auto_connect.setChecked(True)
+        self.auto_connect.setToolTip("记住上次勾选；扫描后连接选中或已配置的实例，多个实例无法确定时请手动选择并连接。")
         self.connect_btn = make_button("连接", self.connect_device)
         self.disconnect_btn = make_button("断开", self.stop_device)
         devices.addWidget(self.device_combo, stretch=1)
@@ -313,13 +283,19 @@ class MainWindow(QMainWindow):
         self.dali_check.setToolTip("日常有扫帚时直接完成，无扫帚时按统一概率查库、可选AI或随机答题；也可单独启动答题。")
         task_l.addWidget(self.dali_check)
         self.daily_checks = {"大理寺答题": self.dali_check}
-        for name, label in (("师门任务", "师门任务"), ("帮派任务", "帮派任务"),
+        for name, label in (("每日福利", "每日福利（5项）"),
+                            ("师门任务", "师门任务"), ("帮派任务", "帮派任务"),
                             ("宝图任务", "宝图任务"), ("五环任务", "五环任务"),
-                            ("卓越竞技场", "卓越竞技场（仅金扫帚）")):
+                            ("卓越竞技场", "卓越竞技场（仅金扫帚）"),
+                            ("召唤兽比斗：单人", "召唤兽比斗：单人（每日3场）")):
             check = QCheckBox(label)
-            check.setChecked(True)
-            if name == "宝图任务":
+            check.setChecked(name != "每日福利")
+            if name == "每日福利":
+                check.setToolTip("只执行当前展开页可见的街坊捐献、每日抽卡、坐骑福利、家园灵修、养育奖励，忽略暴击养成；不滑动查找，执行后继续下一项，本轮不重复执行或回查完成状态；可见任务无待执行项即结束，不要求五项全部打勾。捐献消耗道具；抽卡等8秒随机选一张；坐骑只免费洗炼一次，不付费、不替换天资；灵修选第二只玄武按原次数开始，等5秒关闭，不点停止，会消耗当前显示的训练资源；养育只领左侧亲子礼包，显示已领取后关闭，不培养、不领每周奖励。默认不勾选。")
+            elif name == "宝图任务":
                 check.setToolTip("优先使用已有扫帚；领取时优先文牒通关，否则普通领取后默认每约 5 秒检查完成提示。")
+            elif name == "召唤兽比斗：单人":
+                check.setToolTip("普通日常页前往小朱雀，只补足每日3场；匹配每5秒检查，进入战斗点击自动战斗，每30秒检查结算，最后关闭匹配界面。")
             self.daily_checks[name] = check
             task_l.addWidget(check)
         task_note = QLabel("扫帚优先竞技场、宝图、大理寺；答题统一按右侧正常答题概率执行。其余按列表顺序，五环先核对50活跃度；不足先做下一项，完成后再判断；不处理野外封妖。")
@@ -332,7 +308,7 @@ class MainWindow(QMainWindow):
         self.daily_interval_max.setMinimum(TASK_INTERVAL_MIN_SECONDS)
         self.daily_interval_max.setValue(DEFAULT_TASK_INTERVAL_MAX_SECONDS)
         self.daily_interval_max.setSuffix(" 秒")
-        self.daily_interval_max.setToolTip("普通日常完成后随机等待 10 秒至此最大值；扫帚快速完成及大理寺答题后随机等 8–15 秒供奖励动画结束，不叠加长间隔。最后一项不等待。仅本次打开助手有效。")
+        self.daily_interval_max.setToolTip("仅师门、帮派、五环、宝图通过“前往”普通领取并执行结束后，随机等待 10 秒至此最大值（默认 120 秒）；立即完成、文牒通关、大理寺、竞技场符及福利结束后不加任务间隔。下一项为比斗时上限 30 秒，最后一项不等待。仅本次打开助手有效。")
         interval_row.addWidget(self.daily_interval_max)
         task_l.addLayout(interval_row)
         daily_controls = QHBoxLayout()
@@ -350,6 +326,15 @@ class MainWindow(QMainWindow):
         extra_tasks.addWidget(self.ring_start_btn)
         extra_tasks.addWidget(self.exam_start_btn)
         task_l.addLayout(extra_tasks)
+        wuyao_controls = QHBoxLayout()
+        self.wuyao_start_btn = make_button("开始耀武台", self.start_wuyao)
+        self.wuyao_start_btn.setToolTip("只从右侧日常的争锋武耀台前往真武道童，选择我要以武会友；匹配、自动战斗，最多3场。技能尝试失败继续。")
+        self.auto_wuyao = QCheckBox("自动判断耀武台")
+        self.auto_wuyao.setToolTip("本地时间12:22–13:00、18:02–19:00，空闲已连接时检查右侧日常，每时段最多2次、间隔1分钟；不会抢占当前任务。仅本次打开助手有效。")
+        self.auto_wuyao.toggled.connect(lambda checked: self.check_wuyao_time() if checked else None)
+        wuyao_controls.addWidget(self.wuyao_start_btn)
+        wuyao_controls.addWidget(self.auto_wuyao)
+        task_l.addLayout(wuyao_controls)
         settings_row.addWidget(tasks, 1)
 
         options = QGroupBox("答题控制")
@@ -369,12 +354,40 @@ class MainWindow(QMainWindow):
         ratio_row.addWidget(self.random_percentage)
         self.ai_enabled = QCheckBox("启用 AI（题库未命中时）")
         ratio_row.addWidget(self.ai_enabled)
+        self.ai_config_btn = make_button("配置 AI", self.open_ai_config)
+        self.ai_config_btn.setToolTip("打开本地 config/ai.local.json，填写 base_url、model 和 api_key；地址为 Responses API 基础地址，保存后下次启动答题生效。")
+        ratio_row.addWidget(self.ai_config_btn)
         options_l.addLayout(ratio_row)
         ai_form = QFormLayout()
         self.max_calls = QSpinBox()
         self.max_calls.setRange(1, 1000)
         self.max_calls.setValue(30)
         ai_form.addRow("每日 AI 次数上限：", self.max_calls)
+        self.quiz_pause_min, self.quiz_pause_max, self.quiz_poll_interval = (QDoubleSpinBox() for _ in range(3))
+        for spin, minimum, maximum, default in (
+            (self.quiz_pause_min, 0., QUIZ_PAUSE_MAX_SECONDS, AUTO_ANSWER_INPUT_PAUSE_SECONDS[0]),
+            (self.quiz_pause_max, 0., QUIZ_PAUSE_MAX_SECONDS, AUTO_ANSWER_INPUT_PAUSE_SECONDS[1]),
+            (self.quiz_poll_interval, QUIZ_POLL_MIN_SECONDS, QUIZ_POLL_MAX_SECONDS, AUTO_ANSWER_POLL_SECONDS),
+        ):
+            spin.setDecimals(2)
+            spin.setRange(minimum, maximum)
+            spin.setSingleStep(.05)
+            spin.setSuffix(" 秒")
+            spin.setValue(default)
+        pause_row = QHBoxLayout()
+        pause_row.addWidget(QLabel("最小"))
+        pause_row.addWidget(self.quiz_pause_min)
+        pause_row.addWidget(QLabel("最大"))
+        pause_row.addWidget(self.quiz_pause_max)
+        ai_form.addRow("提交前等待：", pause_row)
+        ai_form.addRow("新题检查间隔：", self.quiz_poll_interval)
+        self.quiz_pause_min.setAccessibleName("提交前最小等待秒数")
+        self.quiz_pause_max.setAccessibleName("提交前最大等待秒数")
+        self.quiz_poll_interval.setAccessibleName("旧题未刷新时的检查间隔秒数")
+        pacing_note = "自动答题、日常大理寺和200环的等待预算，范围0–5秒；从首帧截图计时，扣除识题、查答案耗时。手动单题和科举快答不变。"
+        for spin in (self.quiz_pause_min, self.quiz_pause_max):
+            spin.setToolTip(pacing_note)
+        self.quiz_poll_interval.setToolTip("旧题未刷新或识题校验失败后，额外等待0.05–2秒再检查；新题已识别则立即继续。仅用于自动答题、大理寺和200环答题，不改导航、战斗或乡试节奏。")
         options_l.addLayout(ai_form)
         self.ai_enabled.toggled.connect(lambda _: self._refresh_controls())
         self.random_answer.toggled.connect(lambda _: self._refresh_controls())
@@ -525,6 +538,46 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             self.log(f"配置读取失败：{exc}")
 
+    def quiz_pacing_options(self):
+        pause, poll = validate_quiz_pacing((self.quiz_pause_min.value(), self.quiz_pause_max.value()),
+                                           self.quiz_poll_interval.value())
+        return {"input_pause_seconds": pause, "poll_seconds": poll}
+
+    def _load_quiz_pacing(self):
+        try:
+            values = tuple(float(self.ui_settings.value("quiz_pacing/" + key, str(default), type=str))
+                           for key, default in (("min_seconds", AUTO_ANSWER_INPUT_PAUSE_SECONDS[0]),
+                                                ("max_seconds", AUTO_ANSWER_INPUT_PAUSE_SECONDS[1]),
+                                                ("poll_seconds", AUTO_ANSWER_POLL_SECONDS)))
+            pause, poll = validate_quiz_pacing(values[:2], values[2])
+            if self.ui_settings.status() != QSettings.Status.NoError:
+                raise QuizError("无法读取答题节奏设置。")
+        except (QuizError, ValueError, TypeError):
+            self.log("答题节奏设置读取失败，已恢复默认值；请检查 data/gui.ini。")
+            pause, poll = AUTO_ANSWER_INPUT_PAUSE_SECONDS, AUTO_ANSWER_POLL_SECONDS
+        self.quiz_pause_min.setValue(pause[0])
+        self.quiz_pause_max.setValue(pause[1])
+        self.quiz_poll_interval.setValue(poll)
+
+    def save_quiz_pacing(self):
+        try:
+            options = self.quiz_pacing_options()
+        except QuizError as exc:
+            self.log(str(exc) + " 尚未保存答题节奏。")
+            return
+        for key, value in zip(("min_seconds", "max_seconds", "poll_seconds"),
+                              (*options["input_pause_seconds"], options["poll_seconds"])):
+            self.ui_settings.setValue("quiz_pacing/" + key, value)
+        self.ui_settings.sync()
+        if self.ui_settings.status() != QSettings.Status.NoError:
+            self.log("答题节奏设置保存失败，重启后可能无法恢复；请检查 data 目录写入权限。")
+
+    def save_auto_connect(self, checked: bool):
+        self.ui_settings.setValue("auto_connect", "true" if checked else "false")
+        self.ui_settings.sync()
+        if self.ui_settings.status() != QSettings.Status.NoError:
+            self.log("自动连接设置保存失败，重启后可能无法恢复；请检查 data 目录写入权限。")
+
     def _settings_data(self):
         return {"adb_path": self.adb_edit.text().strip(), "address": self.addr_edit.text().strip(),
                 "account_scope": self.scope_edit.text().strip(), "layout": self.layout_edit.text().strip()}
@@ -565,6 +618,8 @@ class MainWindow(QMainWindow):
         if not self.stop_btn.isEnabled():
             return
         self.worker.stop()
+        if self.current_command == "auto_wuyao":
+            self.wuyao_schedule.finish(self.wuyao_check_key)
         self.was_stopped = True
         self.last_inspection_valid = False
         self.layout_confirmed.setChecked(False)
@@ -586,6 +641,7 @@ class MainWindow(QMainWindow):
         if execute and not (automatic or self.random_answer.isChecked()) and not self.layout_confirmed.isChecked():
             raise QuizError("题目 OCR 已通过，请核对选项和区域框图，再勾选布局确认。")
         return {"execute": execute, **self.quiz_options(),
+                **(self.quiz_pacing_options() if automatic else {}),
                 "layout_confirmed": execute and (automatic or self.random_answer.isChecked()
                                                   or self.layout_confirmed.isChecked())}
 
@@ -645,7 +701,7 @@ class MainWindow(QMainWindow):
             self.log("请先勾选要执行的日常任务。")
             return
         try:
-            options = self.quiz_options()
+            options = {**self.quiz_options(), **self.quiz_pacing_options()}
         except QuizError as exc:
             self.log(str(exc))
             return
@@ -654,7 +710,7 @@ class MainWindow(QMainWindow):
 
     def start_ring(self):
         try:
-            options = self.quiz_options()
+            options = {**self.quiz_options(), **self.quiz_pacing_options()}
         except QuizError as exc:
             self.log(str(exc))
             return
@@ -667,6 +723,25 @@ class MainWindow(QMainWindow):
             self.log(str(exc))
             return
         self.run_command("auto_exam", **options)
+
+    def start_wuyao(self):
+        if not self.connected or self.current_busy or self.worker.busy:
+            return
+        self.run_command("auto_wuyao")
+        if self.current_command == "auto_wuyao":
+            self.wuyao_schedule.record(datetime.now(), finished=True)
+
+    def check_wuyao_time(self):
+        if (not self.auto_wuyao.isChecked() or not self.connected or self.current_busy or self.worker.busy
+                or self.stopping or self.was_stopped or self.worker.stop_requested or self.worker.cancelled.is_set()):
+            return
+        now = datetime.now()
+        if not self.wuyao_schedule.due(now):
+            return
+        self.run_command("auto_wuyao")
+        if self.current_command == "auto_wuyao":
+            self.wuyao_check_key = self.wuyao_schedule.record(now)
+            self.log("已到武耀台开放时间（延后2分钟），检查右侧日常；每时段最多2次。")
 
     def save_feedback(self):
         result = self.outcome_combo.currentData()
@@ -690,21 +765,23 @@ class MainWindow(QMainWindow):
         self._refresh_controls()
 
     def _refresh_controls(self):
-        busy = self.current_busy or self.worker.busy or self.stopping or self.worker.stop_requested
+        busy = self._closing or self.current_busy or self.worker.busy or self.stopping or self.worker.stop_requested
         self.scan_btn.setEnabled(not busy and not self.connected)
         self.auto_connect.setEnabled(not busy and not self.connected)
         self.connect_btn.setEnabled(not busy and not self.connected)
         self.disconnect_btn.setEnabled(self.connected or busy)
         self.stop_btn.setEnabled(
-            busy and self.current_command in ("auto_answer", "auto_daily", "auto_ring", "auto_exam")
+            busy and self.current_command in ("auto_answer", "auto_daily", "auto_ring", "auto_exam", "auto_wuyao")
             and not self.stopping and not self.worker.cancelled.is_set())
         for btn in (self.preview_btn, self.execute_btn, self.auto_btn, self.inspect_btn, self.guard_btn,
                     self.screenshot_btn, self.daily_inspect_btn, self.daily_start_btn, self.ring_start_btn,
-                    self.exam_start_btn):
+                    self.exam_start_btn, self.wuyao_start_btn):
             btn.setEnabled(self.connected and not busy)
         for check in self.daily_checks.values():
             check.setEnabled(not busy)
         self.daily_interval_max.setEnabled(not busy)
+        for spin in (self.quiz_pause_min, self.quiz_pause_max, self.quiz_poll_interval):
+            spin.setEnabled(not busy)
         self.pause_btn.setEnabled(self.connected)
         self.save_settings_btn.setEnabled(not busy and not self.connected)
         self.random_answer.setEnabled(not busy)
@@ -763,7 +840,7 @@ class MainWindow(QMainWindow):
             self.log(f"预览暂停：{payload}")
             return
         if kind == "stop_requested":
-            self.log("已请求停止：进行中的请求可能需要自然返回，但之后不会再提交点击。")
+            self.log("已请求停止：之后不再提交点击；断开或关闭时最多等待5秒，超时将终止设备进程。")
             return
         if kind == "disconnected":
             self.connected = False
@@ -772,7 +849,9 @@ class MainWindow(QMainWindow):
             self.current_command = None
             self.last_inspection_valid = False
             self.layout_confirmed.setChecked(False)
-            self.log("模拟器已断开。")
+            self.log("设备驱动未响应，已终止设备进程并断开；可重新连接。" if payload.get("forced")
+                     else "设备进程已退出，连接已断开；可重新连接。" if payload.get("worker_exited")
+                     else "模拟器已断开。")
             self._refresh_controls()
             return
         if kind == "worker_stopped":
@@ -784,6 +863,9 @@ class MainWindow(QMainWindow):
             return
         if kind == "error":
             command, message = payload
+            if command == "auto_wuyao":
+                self.wuyao_schedule.finish(self.wuyao_check_key)
+                self.wuyao_check_key = None
             self.current_busy = False
             self.current_command = None
             self.log(f"{command} 已暂停：{message}")
@@ -858,6 +940,12 @@ class MainWindow(QMainWindow):
             summary = "科举乡试已停止后续操作。" if result["reason"] == "stopped" else result["message"]
             self._show_result(summary, result)
             self.log(summary)
+        elif command == "auto_wuyao":
+            if result["reason"] != "not_available":
+                self.wuyao_schedule.finish(self.wuyao_check_key)
+            self.wuyao_check_key = None
+            self._show_result(result["message"], result)
+            self.log(result["message"])
         elif command == "bank":
             self.bank_table.setRowCount(len(result))
             for i, row in enumerate(result):
@@ -888,6 +976,21 @@ class MainWindow(QMainWindow):
         if hasattr(self, "preview_label"):
             self._rescale_preview()
 
+    def open_ai_config(self):
+        try:
+            if not LOCAL_AI_CONFIG.exists():
+                template = (ROOT / "config/ai.example.json").read_text(encoding="utf-8")
+                LOCAL_AI_CONFIG.parent.mkdir(parents=True, exist_ok=True)
+                with LOCAL_AI_CONFIG.open("x", encoding="utf-8") as handle:
+                    handle.write(template)
+            opened = QDesktopServices.openUrl(QUrl.fromLocalFile(str(LOCAL_AI_CONFIG)))
+        except (OSError, UnicodeError):
+            opened = False
+        if not opened:
+            self.log("无法打开 AI 配置文件，请手动编辑 config/ai.local.json，并检查文件权限及默认打开程序。")
+            return
+        self.log("已请求打开 config/ai.local.json；保存后下次启动答题生效。请勿分享包含密钥的文件。")
+
     def open_diagnostics(self):
         folder = ROOT / "data/maa/inspection"
         folder.mkdir(parents=True, exist_ok=True)
@@ -902,15 +1005,15 @@ class MainWindow(QMainWindow):
             self.logs.appendPlainText(f"[{stamp}] {message}")
 
     def closeEvent(self, event):
-        # Closing a worker in the middle of an ADB command/paid request is unsafe.
-        if self.current_busy or self.worker.busy or self.stopping or self.worker.stop_requested:
-            QMessageBox.information(self, "操作尚未结束", "请先点击「停止」或「断开」，等待当前操作返回后关闭窗口。")
-            event.ignore()
-            return
-        self.worker.shutdown()
-        self.worker.thread.join(timeout=3)
+        if not self._closing:
+            self._closing = True
+            self.stopping = True
+            self.was_stopped = True
+            self.worker.shutdown()
+            self._refresh_controls()
+            self.log("正在停止并关闭；设备驱动超过5秒未响应将终止设备进程。")
         if self.worker.thread.is_alive():
-            QMessageBox.warning(self, "设备尚未释放", "设备线程仍在停止中，请稍后再关闭。")
+            QTimer.singleShot(50, self.close)
             event.ignore()
             return
         super().closeEvent(event)
@@ -931,7 +1034,7 @@ def main():
                       border-radius: 6px; color: #172554; }
         QPushButton:hover { background: #dce6ff; }
         QPushButton:disabled { color: #9aa6b8; background: #f1f3f8; }
-        QLineEdit, QComboBox, QSpinBox { padding: 6px; border: 1px solid #cad4e5; border-radius: 6px; }
+        QLineEdit, QComboBox, QSpinBox, QDoubleSpinBox { padding: 6px; border: 1px solid #cad4e5; border-radius: 6px; }
         QPlainTextEdit, QTableWidget { background: #fbfcff; border: 1px solid #dbe2ee;
                                      border-radius: 7px; font-weight: 400; }
         QLabel#preview { background: #141c31; color: #c6d4f3; border-radius: 8px; }
@@ -946,4 +1049,5 @@ def main():
 
 
 if __name__ == "__main__":
+    multiprocessing.freeze_support()
     raise SystemExit(main())

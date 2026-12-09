@@ -29,7 +29,18 @@ PALACE = np.asarray(Image.open(Path(__file__).parent / "fixtures/puzzle_palace_b
 PALACE_RAW = tuple(PALACE[row * 159:(row + 1) * 159, col * 158:(col + 1) * 158]
                    for row in range(2) for col in range(2))
 PALACE_SOLVED = (PALACE_RAW[1], PALACE_RAW[2], PALACE_RAW[3], PALACE_RAW[0])
-ARTWORKS = (("landscape", SOLVED), ("portrait", PORTRAIT_SOLVED), ("palace", PALACE_SOLVED))
+# 16:40 real pause: the bottom-right tile's collar gave its open left edge 0.32.
+SIXTEEN_FORTY_BOARD = np.asarray(Image.open(
+    Path(__file__).parent / "fixtures/puzzle_board_pause_1640.png").convert("RGB"))[:, :, ::-1].copy()
+SIXTEEN_FORTY_ART = np.asarray(Image.fromarray(SIXTEEN_FORTY_BOARD[:, :, ::-1]).resize(
+    (316, 318), Image.Resampling.BILINEAR))[:, :, ::-1].copy()
+SIXTEEN_FORTY_RAW = tuple(SIXTEEN_FORTY_ART[row * 159:(row + 1) * 159, col * 158:(col + 1) * 158]
+                         for row in range(2) for col in range(2))
+SIXTEEN_FORTY_SOLVED = tuple(SIXTEEN_FORTY_RAW[i] for i in (0, 3, 1, 2))
+ARTWORKS = (("landscape", SOLVED), ("portrait", PORTRAIT_SOLVED), ("palace", PALACE_SOLVED),
+            ("portrait_native", SIXTEEN_FORTY_SOLVED))
+VARIABLE_EDGE_BOARD = np.asarray(Image.open(
+    Path(__file__).parent / "fixtures/puzzle_variable_inner_edge_1600.png").convert("RGB"))[:, :, ::-1].copy()
 
 
 def puzzle(order=(0, 3, 2, 1), used=0, remaining=None, seconds=115, *, artwork=SOLVED):
@@ -46,6 +57,22 @@ def puzzle(order=(0, 3, 2, 1), used=0, remaining=None, seconds=115, *, artwork=S
               TextBlock("操作规则", .99, (194, 315, 80, 18)),
               TextBlock(f"{seconds}秒", .99, (302, 122, 48, 18))]
     return DailyView(frame, blocks)
+
+
+def variable_edge_view(dx=0, dy=0):
+    # Native 1600x900 capture, cropped at (703,191,1315,805) with a two-pixel margin.
+    x, y = 703 + dx, 191 + dy
+    height, width = VARIABLE_EDGE_BOARD.shape[:2]
+    frame = np.pad(VARIABLE_EDGE_BOARD, ((y, 900 - y - height), (x, 1600 - x - width), (0, 0)))
+    return DailyView(frame, [])
+
+
+def cream_edge_with_missing_samples(supported):
+    centers = np.rint(np.linspace(22, 136, 9)).astype(int)
+    rows = np.any(np.abs(np.arange(159)[:, None] - centers[supported:]) <= 2, axis=1)
+    columns = (np.arange(15) >= 4) & (np.arange(15) < 9)
+    missing = rows[:, None] & columns[None, :]
+    return np.where(missing[:, :, None], np.uint8(50), np.array([195, 225, 245], np.uint8))
 
 
 class PuzzleParsingTests(unittest.TestCase):
@@ -117,6 +144,46 @@ class PuzzleParsingTests(unittest.TestCase):
             with self.subTest(artwork=name, order=order, size=size):
                 self.assertTrue(same_tiles(expected, after))
                 self.assertFalse(same_tiles(before, after))
+
+    def test_sparse_pale_interior_texture_is_not_an_ambiguous_exterior(self):
+        # 16:40 real pause: the bottom-right tile's collar gave its open left edge 0.32;
+        # that score is texture, not a partially covered frame.
+        frame = np.zeros((470, 834, 3), np.uint8)
+        x, y, w, h = BOARD
+        frame[y:y + h, x:x + w] = np.asarray(
+            Image.fromarray(SIXTEEN_FORTY_BOARD[:, :, ::-1]).resize((w, h), Image.Resampling.BILINEAR))[:, :, ::-1]
+        blocks = [TextBlock("当前进度", .99, (195, 178, 80, 18)),
+                  TextBlock("第1关/共1关", .99, (180, 210, 95, 18)),
+                  TextBlock("拼图", .99, (205, 240, 40, 18)),
+                  TextBlock("已操作：0次 剩余：10次", .99, (135, 272, 175, 18)),
+                  TextBlock("操作规则", .99, (194, 315, 80, 18)),
+                  TextBlock("116秒", .99, (302, 122, 48, 18))]
+        self.assertEqual(corner_order(puzzle_tiles(DailyView(frame, blocks))), (0, 2, 3, 1))
+
+    def test_native_variable_inner_edge_is_not_a_frame(self):
+        self.assertEqual(corner_order(puzzle_tiles(variable_edge_view())), (2, 0, 1, 3))
+
+    def test_native_variable_inner_edge_survives_small_crop_offsets(self):
+        for dx, dy in itertools.product(range(-2, 3), repeat=2):
+            with self.subTest(offset=(dx, dy)):
+                self.assertEqual(corner_order(puzzle_tiles(variable_edge_view(dx, dy))), (2, 0, 1, 3))
+
+    def test_latest_landscape_reference_needs_only_left_column_swap(self):
+        order = corner_order(puzzle_tiles(puzzle((2, 1, 0, 3))))
+        self.assertEqual(order, (2, 1, 0, 3))
+        self.assertEqual(swap_plan(order), ((0, 2),))
+
+    def test_frame_requires_seven_matching_patches_but_allows_two_decorations(self):
+        for supported in range(3, 10):
+            edge = cream_edge_with_missing_samples(supported)
+            tile = np.concatenate((PORTRAIT_SOLVED[1][:, :-15], edge), axis=1)
+            tiles = (PORTRAIT_SOLVED[0], tile, *PORTRAIT_SOLVED[2:])
+            with self.subTest(supported=supported):
+                if supported >= 7:
+                    self.assertEqual(corner_order(tiles), (0, 1, 2, 3))
+                else:
+                    with self.assertRaisesRegex(QuizError, "外边缘不明确"):
+                        corner_order(tiles)
 
     def test_uniform_white_blue_or_cream_images_are_not_guessed(self):
         for color in (230, (235, 225, 215), (195, 225, 245)):
@@ -380,6 +447,25 @@ class PuzzleRunnerTests(unittest.TestCase):
             tile = np.concatenate((PORTRAIT_SOLVED[0][:, :-15], edge), axis=1)
             with self.subTest(pale_rows=pale_rows), self.assertRaises(QuizError):
                 self.solver.run(puzzle(artwork=(tile, *PORTRAIT_SOLVED[1:])))
+        self.session.click.assert_not_called()
+
+    def test_false_cream_samples_and_conflicting_frame_evidence_never_click(self):
+        centers = np.rint(np.linspace(22, 136, 9)).astype(int)
+        distances = np.abs(np.arange(159)[:, None] - centers[None, :])
+        sampled_rows = (distances <= 2).any(axis=1)
+        sampled_columns = (np.arange(15) >= 4) & (np.arange(15) < 9)
+        dots = sampled_rows[:, None] & sampled_columns[None, :]
+        sparse = np.where(dots[:, :, None], np.array([195, 225, 245], np.uint8), np.uint8(40))
+        palette = np.array([[195, 225, 245], [160, 180, 235]], np.uint8)
+        alternating = np.broadcast_to(palette[distances.argmin(axis=1) % 2][:, None, :], (159, 15, 3))
+        edges = (("samples-only", sparse), ("different-cream-colors", alternating),
+                 *((f"supported-{count}", cream_edge_with_missing_samples(count)) for count in range(7)))
+        self.runner.read = MagicMock(side_effect=AssertionError("Ambiguous first frame must not acquire input targets"))
+        for name, edge in edges:
+            tile = np.concatenate((PORTRAIT_SOLVED[0][:, :-15], edge), axis=1)
+            with self.subTest(edge=name), self.assertRaisesRegex(QuizError, "外边缘不明确"):
+                self.solver.run(puzzle(artwork=(tile, *PORTRAIT_SOLVED[1:])))
+        self.runner.read.assert_not_called()
         self.session.click.assert_not_called()
 
     def test_stale_start_and_stop_during_pause_prevent_input(self):

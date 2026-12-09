@@ -1,7 +1,8 @@
-"""DHXY quiz core. Python 3.11+; standard library only; never controls a device.
+"""DHXY quiz core. Python 3.11+; never controls a device.
 
-OpenAI integration uses the Responses REST API. OCR and game UI feedback are
-external adapter responsibilities. SQLite data are local, not encrypted.
+OpenAI integration uses the Responses REST API and native Windows certificate
+validation via truststore. OCR and game UI feedback are external adapter
+responsibilities. SQLite data are local, not encrypted.
 """
 from __future__ import annotations
 
@@ -13,6 +14,8 @@ import os
 import random
 import re
 import sqlite3
+import ssl
+import sys
 import threading
 import unicodedata
 import uuid
@@ -24,6 +27,7 @@ from fnmatch import fnmatchcase
 from pathlib import Path
 from typing import Any, Protocol
 from urllib import request, error
+from urllib.parse import urlsplit
 
 
 OCR_TEXT_ERROR_RATIO = .15
@@ -204,11 +208,38 @@ class NoRedirect(request.HTTPRedirectHandler):
         return None
 
 
+def normalize_api_base_url(value: str) -> str:
+    message = "base_url 必须是有效的 HTTP(S) API 基础地址，不能包含账号密码、查询参数或片段。"
+    if not isinstance(value, str) or not value.strip():
+        raise QuizError(message)
+    value = value.strip().rstrip("/")
+    try:
+        parsed = urlsplit(value)
+        if (parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.port == 0
+                or parsed.username is not None or parsed.password is not None or parsed.query or parsed.fragment
+                or any(ord(char) < 33 or ord(char) == 127 for char in value)):
+            raise ValueError()
+    except ValueError:
+        raise QuizError(message) from None
+    return parsed.geturl().rstrip("/")
+
+
+def create_api_ssl_context():
+    if sys.platform != "win32":
+        return ssl.create_default_context()
+    try:
+        import truststore
+    except ImportError:
+        raise QuizError("Windows AI HTTPS 缺少 truststore，请重新运行 setup_gui.bat 安装依赖；未发送请求。") from None
+    return truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+
+
 class OpenAIProvider:
     ENDPOINT = "https://api.openai.com/v1/responses"
 
     def __init__(self, model: str | None = None, timeout: float = 25.0,
-                 max_output_tokens: int = 1536, api_key: str | None = None):
+                 max_output_tokens: int = 1536, api_key: str | None = None, base_url: str | None = None):
+        self.endpoint = normalize_api_base_url(base_url) + "/responses" if base_url is not None else self.ENDPOINT
         self.model = (model or os.environ.get("OPENAI_MODEL", "")).strip()
         self.timeout = timeout
         self.max_output_tokens = max_output_tokens
@@ -241,11 +272,12 @@ class OpenAIProvider:
                                   "strict": True, "schema": SCHEMA}},
             "max_output_tokens": self.max_output_tokens,
         }
-        req = request.Request(self.ENDPOINT, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+        req = request.Request(self.endpoint, json.dumps(payload, ensure_ascii=False).encode("utf-8"),
                               {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}, method="POST")
         try:
             # No automatic retries: a timeout may still have incurred API cost.
-            with request.build_opener(NoRedirect()).open(req, timeout=self.timeout) as response:
+            with request.build_opener(NoRedirect(), request.HTTPSHandler(context=create_api_ssl_context())).open(
+                    req, timeout=self.timeout) as response:
                 data = json.load(response)
         except error.HTTPError as exc:
             # Never echo raw remote responses, headers, or credentials.

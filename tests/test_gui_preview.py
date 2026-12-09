@@ -18,7 +18,7 @@ class GuiPreviewTests(unittest.TestCase):
         self.backend = SimpleNamespace(session=None, connect=Mock(side_effect=self.connect),
                                        capture=Mock(), shutdown=Mock())
         self.messages = Mock()
-        with patch.object(gui_app.threading, "Thread"):
+        with patch("device_worker.threading.Thread"):
             self.worker = gui_app.DeviceWorker(SimpleNamespace(message=self.messages),
                                                backend_factory=lambda: self.backend)
 

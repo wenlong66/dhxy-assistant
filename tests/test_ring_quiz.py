@@ -59,8 +59,9 @@ class RingQuizTests(unittest.TestCase):
             backend.cfg = {"account_scope": SCOPE, "layout": ROOT / "config/dali.layout.json",
                            "database": Path(folder) / "quiz.sqlite3", "runtime_dir": Path(folder),
                            "timeout_seconds": 2}
-            with patch("gui_backend.answer_once", side_effect=lambda *args, **kwargs: answer_once(
-                    *args, **kwargs, sleep=lambda _: None)):
+            with patch.object(gui_backend.DailyRunner, "start_view"), \
+                    patch("gui_backend.answer_once", side_effect=lambda *args, **kwargs: answer_once(
+                        *args, **kwargs, sleep=lambda _: None)):
                 result = backend.auto_answer(random_percentage=100, should_stop=lambda: False)
         self.assertEqual(result, {"submitted": 1, "reason": "completed"})
         session.click.assert_called_once()
@@ -105,6 +106,56 @@ class RingQuizTests(unittest.TestCase):
         source.session.capture.assert_called_once()
         self.assertEqual(observed.buttons, {k: rect for k, rect in source.layout.scaled(834, 470, "buttons").items()
                                           if k in "ABC"})
+
+    def test_fast_reject_wrong_layout_saves_ocr_without_skipping_two_fresh_reads(self):
+        source = reader()
+        source.session.capture = MagicMock(wraps=source.session.capture)
+        original_ocr = source.session.ocr.side_effect
+        popup_rois = set(source.layout.scaled(834, 470).values())
+        source.session.ocr.side_effect = lambda frame, roi, **kwargs: (
+            original_ocr(frame, roi, **kwargs) if roi in popup_rois else [])
+        shared = UnifiedQuizReader(source.session, Layout.load(ROOT / "config/dali.layout.json"), SCOPE)
+        first, final = shared.read(), shared.read()
+        assert_same(first, final)
+        self.assertEqual(first.question.stem, STEM)
+        self.assertEqual(source.session.capture.call_count, 2)
+        self.assertEqual(source.session.ocr.call_count, 20)
+        source.session.click.assert_not_called()
+
+    def test_dali_layout_keeps_all_nine_ocr_regions_and_priority(self):
+        from test_device import fields as dali_fields
+        data = dali_fields()
+        layout = Layout.load(ROOT / "config/dali.layout.json")
+        rois = layout.scaled(834, 470)
+        frame = NS(shape=(470, 834, 3))
+        session = NS(address="offline-dali", capture=MagicMock(return_value=frame), ocr=MagicMock(
+            side_effect=lambda image, roi, **kwargs: data.get(
+                next(name for name, rect in rois.items() if rect == roi), [])))
+        shared = UnifiedQuizReader(session, layout, SCOPE)
+        with patch.object(shared.popup, "read_fields") as popup:
+            observed = shared.read()
+        self.assertIn("34", observed.question.stem)
+        self.assertEqual(session.ocr.call_count, 9)
+        self.assertEqual(observed.buttons, layout.scaled(834, 470, "buttons"))
+        popup.assert_not_called()
+        data = {**data, "label_A": []}
+        _, _, inspected, _ = shared.dali.inspect()
+        self.assertIn("question", inspected)
+        self.assertEqual(session.ocr.call_count, 18)
+
+    def test_valid_dali_a_label_alone_does_not_authorize_wrong_layout(self):
+        source = reader()
+        original_ocr = source.session.ocr.side_effect
+        popup_rois = set(source.layout.scaled(834, 470).values())
+        dali_a = Layout.load(ROOT / "config/dali.layout.json").scaled(834, 470)["label_A"]
+        source.session.ocr.side_effect = lambda frame, roi, **kwargs: (
+            [TextBlock("A", .99, dali_a)] if roi == dali_a else
+            original_ocr(frame, roi, **kwargs) if roi in popup_rois else [])
+        shared = UnifiedQuizReader(source.session, Layout.load(ROOT / "config/dali.layout.json"), SCOPE)
+        observed = shared.read()
+        self.assertEqual(observed.question.stem, STEM)
+        self.assertEqual(observed.buttons, {key: box for key, box in source.layout.scaled(834, 470, "buttons").items()
+                                           if key in "ABC"})
 
     def test_reads_actual_stem_and_two_three_or_four_options(self):
         for count in (2, 3, 4):

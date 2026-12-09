@@ -1,0 +1,263 @@
+"""Synthetic states plus button crops; no device access or OCR calibration claims."""
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import numpy as np
+
+from daily_tasks import Card, DailyRunner, DailyStopped, DailyView
+from daily_welfare import (CARD_FLIP_WAIT_SECONDS, CLOSE_BUTTON, DONATE_BUTTON, DRAW_CARDS,
+                           DRAW_CLOSE_BUTTON, DRAW_GRID, FIRST_ITEM, NAME, PLUS_BUTTON,
+                           SELECTED_EDGE, DailyWelfare, donate_target, donation_card,
+                           draw_card, draw_target, expand_target, first_item_target, plus_target, template)
+from quiz_core import QuizError
+from quiz_vision import TextBlock
+
+
+def view(scene, *, done=False, selected=False, scale=1):
+    frame = np.zeros((470, 834, 3), dtype=np.uint8)
+    labels = [("本日经验", (130, 65, 80, 20)), ("日常", (720, 100, 30, 35)),
+              (NAME, (260, 115, 70, 20))] if scene == "activity" else [("街坊捐献", (375, 70, 95, 20))]
+    crops = []
+    if scene == "activity":
+        labels = [*labels, ("街坊捐献", (495, 200, 90, 20)),
+                  (f"日次数：{int(done)}/1", (540, 230, 95, 20)), ("前往", (655, 230, 40, 20)),
+                  ("每日抽卡", (260, 280, 90, 20)),
+                  (f"日次数：{int(done)}/1", (310, 309, 105, 20)), ("前往", (425, 309, 40, 20))]
+    elif scene == "overview":
+        labels = [*labels, ("选择捐献道具", (370, 303, 100, 20))]
+        crops = [("plus", PLUS_BUTTON), ("close", CLOSE_BUTTON)]
+    elif scene == "selection":
+        labels = [*labels, (f"选择需求道具({int(selected)}/1)", (445, 105, 165, 20)),
+                  ("护甲符", (350, 188, 60, 20)), ("捐献", (480, 360, 50, 20))]
+        crops = [("donate", DONATE_BUTTON), ("close", CLOSE_BUTTON)]
+        if selected:
+            x, y, w, h = SELECTED_EDGE
+            frame[y:y+h, x:x+w] = (160, 200, 40)
+    elif scene == "draw":
+        labels = [("组合奖励", (185, 70, 80, 18)), ("从上方翻开一张卡片", (440, 385, 180, 20))]
+        crops = [("draw_backs", DRAW_GRID), ("draw_close", DRAW_CLOSE_BUTTON)]
+    for name, (x, y, w, h) in crops:
+        frame[y:y+h, x:x+w] = template(name)
+    blocks = [TextBlock(text, .99, tuple(v * scale for v in box)) for text, box in labels]
+    return DailyView(np.repeat(np.repeat(frame, scale, 0), scale, 1), blocks)
+
+
+class DailyWelfareTests(unittest.TestCase):
+    def test_only_donation_counter_and_calibrated_targets_are_used(self):
+        for scale in (1, 2):
+            with self.subTest(scale=scale):
+                activity = view("activity", scale=scale)
+                self.assertEqual(donation_card(activity).current, 0)
+                self.assertTrue(donation_card(view("activity", done=True, scale=scale)).done)
+                with self.assertRaises(QuizError):
+                    expand_target(activity)
+                self.assertEqual(plus_target(view("overview", scale=scale)), PLUS_BUTTON)
+                selected = view("selection", selected=True, scale=scale)
+                self.assertEqual(first_item_target(selected), FIRST_ITEM)
+                self.assertEqual(donate_target(selected), DONATE_BUTTON)
+                with self.assertRaises(QuizError):
+                    donate_target(view("selection", scale=scale))
+        activity = view("activity")
+        for count in ("", "日次数：0/10"):
+            blocks = [TextBlock(count if "日次数" in b.text else b.text, b.score, b.box) for b in activity.blocks]
+            with self.assertRaisesRegex(QuizError, "日次数未读清"):
+                donation_card(DailyView(activity.frame, blocks))
+
+    def test_one_donation_and_completed_entry_is_skipped(self):
+        runner = MagicMock()
+        welfare = DailyWelfare(runner)
+        welfare.tap = MagicMock()
+        pending = Card(NAME, 0, 1, "前往", (655, 230, 40, 20))
+        done = Card(NAME, 1, 1, "", None)
+        welfare.inspect = MagicMock(return_value=(view("activity"), pending))
+        runner.until.side_effect = [view("overview"), view("selection"), view("selection", selected=True),
+                                   view("activity", done=True)]
+        self.assertTrue(welfare.donate())
+        targets = [call.args[1] for call in welfare.tap.call_args_list]
+        self.assertEqual(targets[1:], [plus_target, first_item_target, donate_target])
+        with self.assertRaises(QuizError):
+            targets[0](view("activity", done=True))
+        welfare.tap.reset_mock()
+        welfare.inspect = MagicMock(return_value=(view("activity", done=True), done))
+        self.assertFalse(welfare.donate())
+        welfare.tap.assert_not_called()
+
+    def test_auto_return_does_not_reinspect_or_repeat_donation(self):
+        runner = MagicMock()
+        welfare = DailyWelfare(runner)
+        welfare.tap = MagicMock()
+        pending = Card(NAME, 0, 1, "前往", (655, 230, 40, 20))
+        welfare.inspect = MagicMock(return_value=(view("activity"), pending))
+        runner.until.side_effect = [view("overview"), view("selection"), view("selection", selected=True),
+                                   view("activity", done=True)]
+        self.assertTrue(welfare.donate())
+        welfare.inspect.assert_called_once()
+        self.assertEqual(sum(call.args[1] is donate_target for call in welfare.tap.call_args_list), 1)
+
+    def test_refresh_stop_staleness_and_page_change_prevent_donation(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for scenario in ("stop", "stale", "changed", "resized", "valid"):
+                with self.subTest(scenario=scenario):
+                    session = MagicMock()
+                    stopped = scenario == "stop"
+                    runner = DailyRunner(session, Path(folder), lambda: stopped and runner.sleep.called)
+                    runner.sleep = MagicMock()
+                    original = view("selection", selected=True)
+                    fresh = view("selection", selected=scenario != "changed", scale=2 if scenario == "resized" else 1)
+                    if scenario == "stale":
+                        fresh = DailyView(fresh.frame, fresh.blocks, captured_at=0)
+                    with patch.object(runner, "read", return_value=fresh), \
+                            patch("daily_tasks.random.uniform", return_value=.4) as pause:
+                        if scenario == "valid":
+                            runner.tap(original, DONATE_BUTTON, locate=donate_target)
+                            x, y = session.click.call_args.args
+                            bx, by, w, h = DONATE_BUTTON
+                            self.assertTrue(bx < x < bx+w and by < y < by+h)
+                            pause.assert_called_once_with(.3, 1.0)
+                        else:
+                            with self.assertRaises((QuizError, DailyStopped)):
+                                runner.tap(original, DONATE_BUTTON, locate=donate_target)
+                            session.click.assert_not_called()
+
+    def test_draw_targets_require_six_backs_and_use_their_own_daily_count(self):
+        for scale in (1, 2):
+            with self.subTest(scale=scale):
+                self.assertFalse(draw_card(view("activity", scale=scale)).done)
+                self.assertTrue(draw_card(view("activity", done=True, scale=scale)).done)
+                ready = view("draw", scale=scale)
+                for box in DRAW_CARDS:
+                    self.assertEqual(draw_target(ready, box), box)
+                changed = DailyView(np.zeros_like(ready.frame),
+                                    [TextBlock(b.text, b.score, tuple(v * scale for v in b.box))
+                                     for b in ready.blocks])
+                with self.assertRaises(QuizError):
+                    draw_target(changed, DRAW_CARDS[0])
+
+    def test_draw_waits_eight_seconds_then_chooses_one_and_skips_completed(self):
+        runner = MagicMock()
+        welfare = DailyWelfare(runner)
+        welfare.tap = MagicMock()
+        pending = Card(NAME, 0, 1, "前往", (425, 309, 40, 20))
+        done = Card(NAME, 1, 1, "", None)
+        welfare.inspect = MagicMock(side_effect=[(view("activity"), pending), (view("activity", done=True), done)])
+        runner.until.return_value = view("draw")
+        runner.read.side_effect = [view("draw"), view("activity", done=True)]
+        events = []
+        runner.sleep.side_effect = lambda seconds: events.append(("sleep", seconds))
+        welfare.tap.side_effect = lambda current, locate: events.append(("tap", locate))
+        with patch("daily_welfare.random.choice", return_value=DRAW_CARDS[-1]) as choose:
+            self.assertTrue(welfare.draw())
+        choose.assert_called_once_with(DRAW_CARDS)
+        self.assertEqual(events[1], ("sleep", CARD_FLIP_WAIT_SECONDS))
+        self.assertEqual(CARD_FLIP_WAIT_SECONDS, 8)
+        pick = welfare.tap.call_args_list[1].args[1]
+        self.assertEqual(pick(view("draw")), DRAW_CARDS[-1])
+        self.assertEqual(welfare.tap.call_count, 2)
+        welfare.inspect.assert_called_once_with(draw_card)
+        welfare.tap.reset_mock()
+        welfare.inspect = MagicMock(return_value=(view("activity", done=True), done))
+        self.assertFalse(welfare.draw())
+        welfare.tap.assert_not_called()
+
+    def test_stop_during_eight_second_wait_never_flips_a_card(self):
+        runner = MagicMock()
+        welfare = DailyWelfare(runner)
+        welfare.tap = MagicMock()
+        welfare.inspect = MagicMock(return_value=(view("activity"),
+                                    Card(NAME, 0, 1, "前往", (425, 309, 40, 20))))
+        runner.until.return_value = view("draw")
+        runner.sleep.side_effect = DailyStopped()
+        with self.assertRaises(DailyStopped), patch("daily_welfare.random.choice") as choose:
+            welfare.draw()
+        runner.sleep.assert_called_once_with(8)
+        self.assertEqual(welfare.tap.call_count, 1)
+        choose.assert_not_called()
+
+    def test_draw_rechecks_the_grid_after_the_random_pause(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = MagicMock()
+            runner = DailyRunner(session, Path(folder), lambda: False)
+            runner.sleep = MagicMock()
+            ready = view("draw")
+            changed = DailyView(np.zeros_like(ready.frame), ready.blocks)
+            with patch.object(runner, "read", return_value=changed):
+                with self.assertRaises(QuizError):
+                    runner.tap(ready, DRAW_CARDS[0], locate=lambda v: draw_target(v, DRAW_CARDS[0]))
+            session.click.assert_not_called()
+
+    def test_completed_interval_only_precedes_first_performed_visible_task(self):
+        from test_welfare_visible import visible_view
+        welfare = DailyWelfare(MagicMock())
+        welfare.list_view = MagicMock(side_effect=lambda _view=None: visible_view(
+            "街坊捐献", "每日抽卡", "坐骑福利", "家园灵修", "养育奖励"))
+        for donated in (False, True):
+            with patch.object(welfare, "donate", return_value=donated) as donate, \
+                    patch.object(welfare, "draw", return_value=True) as draw, \
+                    patch.object(welfare, "mount", return_value=False) as mount, \
+                    patch.object(welfare, "home", return_value=False) as home, \
+                    patch.object(welfare, "parenting", return_value=False) as parenting:
+                self.assertTrue(welfare.run(completed_interval=(10, 180)))
+            donate.assert_called_once_with(completed_interval=(10, 180))
+            draw.assert_called_once_with(completed_interval=None if donated else (10, 180))
+            mount.assert_called_once_with(completed_interval=None)
+            home.assert_called_once_with(completed_interval=None)
+            parenting.assert_called_once_with(completed_interval=None)
+
+    def test_parenting_claims_left_gift_once_or_only_closes_when_already_claimed(self):
+        from daily_welfare import parenting_claim_target, parenting_close_target
+        for already_claimed in (False, True):
+            with self.subTest(already_claimed=already_claimed):
+                runner = MagicMock()
+                welfare = DailyWelfare(runner)
+                welfare.inspect = MagicMock(return_value=(view("activity"),
+                                            Card(NAME, None, 1, "查看", (655, 230, 40, 20))))
+                welfare.tap = MagicMock()
+                runner.until.return_value = MagicMock()
+                with patch("daily_welfare.parenting_claimed", return_value=already_claimed):
+                    self.assertEqual(welfare.parenting(), not already_claimed)
+                targets = [call.args[1] for call in welfare.tap.call_args_list]
+                self.assertEqual(targets[1:], [*([] if already_claimed else [parenting_claim_target]),
+                                              parenting_close_target])
+                self.assertEqual(runner.until.call_count, 2 if already_claimed else 3)
+
+    def test_home_starts_once_waits_five_seconds_and_only_closes_training(self):
+        from daily_welfare import home_close_target, home_npc_target, home_start_target
+        for was_training in (False, True):
+            with self.subTest(was_training=was_training):
+                runner = MagicMock()
+                welfare = DailyWelfare(runner)
+                welfare.inspect = MagicMock(return_value=(view("activity"),
+                                            Card(NAME, None, 1, "前往", (425, 310, 40, 20))))
+                welfare.tap = MagicMock()
+                runner.until.return_value = MagicMock()
+                with patch("daily_welfare.home_selected", return_value=True), \
+                        patch("daily_welfare.home_training", side_effect=[was_training, True]):
+                    self.assertEqual(welfare.home(), not was_training)
+                targets = [call.args[1] for call in welfare.tap.call_args_list]
+                self.assertEqual(targets[1:], [home_npc_target,
+                                 *([] if was_training else [home_start_target]), home_close_target])
+                if was_training:
+                    runner.sleep.assert_not_called()
+                else:
+                    runner.sleep.assert_called_once_with(5)
+
+    def test_welfare_only_and_mixed_selection_do_not_enter_broom_for_welfare(self):
+        with tempfile.TemporaryDirectory() as folder:
+            for selected in ([NAME], [NAME, "召唤兽比斗：单人"]):
+                runner = DailyRunner(MagicMock(), Path(folder), lambda: False)
+                with patch.object(runner, "start_view", return_value=DailyView(np.zeros((470, 834, 3)), [])), \
+                        patch.object(runner, "save"), patch.object(runner, "save_metrics"), \
+                        patch.object(DailyWelfare, "run", return_value=True) as run, \
+                        patch.object(runner, "stable_list", return_value=(view("activity"),
+                                     [Card("召唤兽比斗：单人", 3, 3, "", None)])) as stable:
+                    result = runner.run(selected)
+                self.assertEqual(set(result["completed"]), set(selected))
+                run.assert_called_once()
+                self.assertNotIn(NAME, runner.selected)
+                self.assertEqual(stable.call_count, int(len(selected) > 1))
+
+
+if __name__ == "__main__":
+    unittest.main()

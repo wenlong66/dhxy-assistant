@@ -594,6 +594,64 @@ class APIParsingTests(unittest.TestCase):
         with self.assertRaises(QuizError):
             OpenAIProvider().parse_response(self.response({"decision": "answer", "answer_text": "北京", "reason_summary": "fixture", "click": "execute"}))
 
+    def test_windows_api_uses_native_verified_context_instead_of_expired_python_chain(self):
+        import io
+        import ssl
+        from types import SimpleNamespace
+        from urllib import error, request
+        import quiz_core
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        factory = unittest.mock.Mock(return_value=context)
+        opener = unittest.mock.Mock()
+        opener.open.return_value = io.StringIO(json.dumps(self.response(
+            {"decision": "answer", "answer_text": "北京", "reason_summary": "fixture"})))
+        def build_opener(*handlers):
+            self.assertTrue(any(isinstance(handler, quiz_core.NoRedirect) for handler in handlers))
+            if not any(isinstance(handler, request.HTTPSHandler) and handler._context is context for handler in handlers):
+                raise error.URLError(ssl.SSLCertVerificationError("certificate has expired; private-test-value"))
+            return opener
+        original_context = ssl.SSLContext
+        with patch("sys.platform", "win32"), \
+                patch.dict("sys.modules", {"truststore": SimpleNamespace(SSLContext=factory)}), \
+                patch("quiz_core.request.build_opener", side_effect=build_opener):
+            result = OpenAIProvider("test-model", api_key="test-key").answer(q(), [])
+        self.assertEqual(result.answer_text, "北京")
+        factory.assert_called_once_with(ssl.PROTOCOL_TLS_CLIENT)
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+        self.assertIs(ssl.SSLContext, original_context)
+        opener.open.assert_called_once()
+
+    def test_windows_api_missing_native_dependency_stops_before_request(self):
+        with patch("sys.platform", "win32"), patch.dict("sys.modules", {"truststore": None}), \
+                patch("quiz_core.request.build_opener") as opener:
+            with self.assertRaisesRegex(QuizError, "truststore"):
+                OpenAIProvider("test-model", api_key="test-key").answer(q(), [])
+            opener.assert_not_called()
+
+    def test_windows_api_network_failure_is_not_retried_or_exposed(self):
+        import ssl
+        from types import SimpleNamespace
+        from urllib.error import URLError
+        with patch("sys.platform", "win32"), \
+                patch.dict("sys.modules", {"truststore": SimpleNamespace(SSLContext=ssl.SSLContext)}), \
+                patch("quiz_core.request.build_opener") as opener:
+            opener.return_value.open.side_effect = URLError("private-test-value")
+            with self.assertRaises(QuizError) as raised:
+                OpenAIProvider("test-model", api_key="test-key").answer(q(), [])
+            self.assertNotIn("private-test-value", str(raised.exception))
+            opener.return_value.open.assert_called_once()
+
+    def test_non_windows_api_keeps_standard_verified_context(self):
+        import ssl
+        import quiz_core
+        context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        with patch("sys.platform", "linux"), patch("quiz_core.ssl.create_default_context", return_value=context) as factory:
+            self.assertIs(quiz_core.create_api_ssl_context(), context)
+        factory.assert_called_once_with()
+        self.assertEqual(context.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(context.check_hostname)
+
 
 if __name__ == "__main__": unittest.main()
 
@@ -606,6 +664,34 @@ class ModelConfigurationTests(unittest.TestCase):
     def test_explicit_model_overrides_environment(self):
         with patch.dict("os.environ", {"OPENAI_MODEL": "environment-model"}, clear=True):
             self.assertEqual(OpenAIProvider("explicit-model").model, "explicit-model")
+
+    def test_base_url_controls_actual_responses_request_and_keeps_default(self):
+        import io
+        response = {"status": "completed", "output": [{"type": "message", "content": [
+            {"type": "output_text", "text": json.dumps({"decision": "answer", "answer_text": "北京",
+                                                         "reason_summary": "fixture"})}]}]}
+        for base_url, endpoint in ((None, "https://api.openai.com/v1/responses"),
+                                   ("https://api.example.invalid/v1", "https://api.example.invalid/v1/responses"),
+                                   ("https://api.example.invalid/v1/", "https://api.example.invalid/v1/responses"),
+                                   ("http://127.0.0.1:8080/v1", "http://127.0.0.1:8080/v1/responses")):
+            with self.subTest(base_url=base_url), patch("quiz_core.request.build_opener") as opener:
+                opener.return_value.open.return_value = io.StringIO(json.dumps(response))
+                provider = OpenAIProvider("test-model", api_key="test-key", base_url=base_url)
+                self.assertEqual(provider.answer(q(), []).answer_text, "北京")
+                req = opener.return_value.open.call_args.args[0]
+                self.assertEqual(req.full_url, endpoint)
+                self.assertEqual(req.get_method(), "POST")
+                self.assertEqual(req.get_header("Authorization"), "Bearer test-key")
+
+    def test_invalid_base_url_stops_before_network_and_does_not_echo_credentials(self):
+        for base_url in ("", "not-a-url", "ftp://example.invalid/v1", "https://example.invalid:bad/v1",
+                         "https://user:private-value@example.invalid/v1", "https://example.invalid/v1?key=private-value",
+                         "https://example.invalid/v1#private-value", "https://example.invalid/bad path"):
+            with self.subTest(base_url=base_url), patch("quiz_core.request.build_opener") as opener:
+                with self.assertRaisesRegex(QuizError, "base_url") as error:
+                    OpenAIProvider("test-model", api_key="private-value", base_url=base_url)
+                self.assertNotIn("private-value", str(error.exception))
+                opener.assert_not_called()
 
     def test_missing_model_stops_before_network(self):
         with patch.dict("os.environ", {}, clear=True), patch("quiz_core.request.build_opener") as opener:
