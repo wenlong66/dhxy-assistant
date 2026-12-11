@@ -7,8 +7,8 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from daily_tasks import DailyRunner, DailyStopped, DailyView
-from daily_welfare import DailyWelfare, WelfareCardHidden, donation_card, mount_card, welfare_page_confirmed
+from daily_tasks import Card, DailyRunner, DailyStopped, DailyView
+from daily_welfare import NAME, DailyWelfare, WelfareCardHidden, donation_card, mount_card, welfare_page_confirmed
 from quiz_core import QuizError
 from quiz_vision import TextBlock
 from test_welfare_completion import completed_view
@@ -36,6 +36,45 @@ def visible_view(*titles, done=(), clipped=False):
 
 
 class WelfareVisibleTests(unittest.TestCase):
+    def test_missing_welfare_entry_on_confirmed_daily_tab_continues_other_tasks(self):
+        name = "帮派任务"
+        for disappears_during_pause in (False, True):
+            with self.subTest(disappears_during_pause=disappears_during_pause), tempfile.TemporaryDirectory() as folder:
+                session = MagicMock()
+                runner = DailyRunner(session, Path(folder), lambda: False)
+                missing = visible_view()
+                collapsed = DailyView(missing.frame, [*missing.blocks, TextBlock(NAME, .99, (260, 115, 70, 20))])
+                views = [collapsed, missing] if disappears_during_pause else [missing]
+                pending = Card(name, 0, 20, "前往", (425, 310, 40, 20))
+                done = Card(name, 20, 20, "", None)
+                with patch.object(runner, "start_view", return_value=missing), \
+                        patch.object(runner, "read", side_effect=views), patch.object(runner, "sleep"), \
+                        patch.object(runner, "stable_list", side_effect=[(missing, [pending]), (missing, [done])]), \
+                        patch.object(runner, "pickup", return_value=False) as pickup, \
+                        patch.object(runner, "wait_task") as wait_task:
+                    result = runner.run([NAME, name])
+                self.assertEqual(result, {"reason": "completed", "completed": [NAME, name], "pending": []})
+                pickup.assert_called_once_with(missing, pending)
+                wait_task.assert_called_once_with(name)
+                session.click.assert_not_called()
+                session.swipe.assert_not_called()
+
+    def test_missing_header_is_not_a_skip_on_an_unconfirmed_page_or_with_duplicate_titles(self):
+        with tempfile.TemporaryDirectory() as folder:
+            session = MagicMock()
+            runner = DailyRunner(session, Path(folder), lambda: False)
+            missing = visible_view()
+            header = TextBlock(NAME, .99, (260, 115, 70, 20))
+            collapsed = DailyView(missing.frame, [*missing.blocks, header])
+            duplicate = DailyView(missing.frame, [*collapsed.blocks, TextBlock(NAME, .99, (260, 145, 70, 20))])
+            unknown = DailyView(missing.frame, [])
+            for views in ([duplicate], [collapsed, unknown]):
+                with patch.object(runner, "read", side_effect=views), patch.object(runner, "sleep"):
+                    with self.assertRaises(QuizError):
+                        DailyWelfare(runner).run()
+            session.click.assert_not_called()
+            session.swipe.assert_not_called()
+
     def test_only_visible_tasks_run_once_without_post_checks_or_scrolling(self):
         with tempfile.TemporaryDirectory() as folder:
             session = MagicMock()

@@ -1,0 +1,193 @@
+{
+  "note": "Sanitized native OCR of the supplied timed A/B township question. Initial label_A confidence was about 0.774; the tighter calibrated ROI is replayed separately. Only question and option pixels/text are retained.",
+  "size": [
+    1600,
+    900
+  ],
+  "regions": {
+    "question": [
+      476,
+      316,
+      756,
+      132
+    ],
+    "label_A": [
+      497,
+      517,
+      46,
+      52
+    ],
+    "label_B": [
+      856,
+      517,
+      46,
+      52
+    ],
+    "label_C": [
+      497,
+      645,
+      46,
+      52
+    ],
+    "label_D": [
+      856,
+      645,
+      46,
+      52
+    ],
+    "option_A": [
+      545,
+      486,
+      268,
+      110
+    ],
+    "option_B": [
+      904,
+      486,
+      268,
+      110
+    ],
+    "option_C": [
+      545,
+      615,
+      268,
+      109
+    ],
+    "option_D": [
+      904,
+      615,
+      268,
+      109
+    ]
+  },
+  "fields": {
+    "question": [
+      {
+        "text": "第1/20题：电视遥控器可以通过镜子反射进行遥控电视",
+        "score": 0.99551,
+        "box": [
+          478,
+          325,
+          693,
+          31
+        ]
+      },
+      {
+        "text": "吗?",
+        "score": 0.8375,
+        "box": [
+          476,
+          362,
+          54,
+          31
+        ]
+      }
+    ],
+    "label_A": [
+      {
+        "text": "A",
+        "score": 0.773851,
+        "box": [
+          497,
+          517,
+          46,
+          52
+        ]
+      }
+    ],
+    "label_B": [
+      {
+        "text": "B",
+        "score": 0.993136,
+        "box": [
+          856,
+          517,
+          46,
+          52
+        ]
+      }
+    ],
+    "label_C": [
+      {
+        "text": "",
+        "score": 0.0,
+        "box": [
+          497,
+          645,
+          46,
+          52
+        ]
+      }
+    ],
+    "label_D": [
+      {
+        "text": "",
+        "score": 0.0,
+        "box": [
+          856,
+          645,
+          46,
+          52
+        ]
+      }
+    ],
+    "option_A": [
+      {
+        "text": "不可以",
+        "score": 0.999978,
+        "box": [
+          545,
+          528,
+          91,
+          32
+        ]
+      }
+    ],
+    "option_B": [
+      {
+        "text": "可以",
+        "score": 0.999991,
+        "box": [
+          904,
+          527,
+          60,
+          34
+        ]
+      }
+    ],
+    "option_C": [],
+    "option_D": []
+  },
+  "label_rechecks": [
+    {
+      "reference_roi": [
+        260,
+        274,
+        20,
+        24
+      ],
+      "roi": [
+        499,
+        525,
+        38,
+        46
+      ],
+      "blocks": [
+        {
+          "text": "A",
+          "score": 0.934935,
+          "box": [
+            499,
+            525,
+            38,
+            46
+          ]
+        }
+      ]
+    }
+  ],
+  "crop_origin": [
+    473,
+    315
+  ]
+}

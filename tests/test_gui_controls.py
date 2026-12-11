@@ -203,21 +203,18 @@ class GuiConnectionControlTests(unittest.TestCase):
                           window.quiz_poll_interval.value()), (.1, .3, .1))
         window.quiz_pause_min.setValue(.1)
         window.quiz_pause_max.setValue(.4)
-        window.quiz_poll_interval.setValue(.1)
+        window.quiz_poll_interval.setValue(.15)
         automatic = window.answer_params(execute=True, automatic=True)
         self.assertEqual(automatic["input_pause_seconds"], (.1, .4))
-        self.assertEqual(automatic["poll_seconds"], .1)
+        self.assertEqual(automatic["poll_seconds"], .15)
         self.assertNotIn("input_pause_seconds", window.answer_params(execute=False))
-        for command, start in (("auto_daily", window.start_daily), ("auto_ring", window.start_ring)):
+        for command, start in (("auto_daily", window.start_daily), ("auto_ring", window.start_ring),
+                               ("auto_exam", window.start_exam)):
             with self.subTest(command=command), patch.object(window, "run_command") as run:
                 start()
                 self.assertEqual(run.call_args.args[0], command)
                 self.assertEqual(run.call_args.kwargs["input_pause_seconds"], (.1, .4))
-                self.assertEqual(run.call_args.kwargs["poll_seconds"], .1)
-        with patch.object(window, "run_command") as run:
-            window.start_exam()
-            self.assertNotIn("input_pause_seconds", run.call_args.kwargs)
-            self.assertNotIn("poll_seconds", run.call_args.kwargs)
+                self.assertEqual(run.call_args.kwargs["poll_seconds"], .15)
         window.current_busy = True
         window._refresh_controls()
         self.assertTrue(all(not spin.isEnabled() for spin in
@@ -243,6 +240,7 @@ class GuiConnectionControlTests(unittest.TestCase):
         self.window.quiz_pause_max.setValue(1.)
         with patch.object(self.window, "run_command") as run, patch.object(gui_app.QMessageBox, "question") as confirm:
             self.window.start_auto_answer()
+            self.window.start_exam()
         run.assert_not_called()
         confirm.assert_not_called()
         self.assertIn("等待", self.window.logs.toPlainText())

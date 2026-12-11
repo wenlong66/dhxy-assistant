@@ -56,6 +56,12 @@ def npc():
     return view(("乡试考官", (625, 180, 90, 20)), ("我就是来考的", (610, 296, 100, 20)))
 
 
+def resume_npc():
+    replay = json.loads((FIXTURES / "exam_resume_ocr.json").read_text(encoding="utf-8"))
+    return DailyView(np.zeros((470, 834, 3), dtype=np.uint8),
+                     [TextBlock(b["text"], b["score"], tuple(b["box"])) for b in replay["blocks"]])
+
+
 def notice():
     return view(("乡试考生须知", (330, 73, 155, 25)),
                 ("通过乡试20道题，答错每题增加30秒，10分钟内通过可获省试资格", (190, 148, 440, 65)),
@@ -200,7 +206,7 @@ class ExamRunnerTests(unittest.TestCase):
 
     def test_delayed_click_and_blank_refresh_do_not_resubmit_old_question(self):
         with tempfile.TemporaryDirectory() as tmp:
-            runner = self.runner(tmp)
+            runner = self.runner(tmp, poll_seconds=.07)
             runner.sleep = MagicMock()
             old, new = source(19)[0].read(), source(20)[0].read()
             with patch("exam_tasks.read_for_answer", side_effect=[old, old, ReadError("刷题中"), old, new]):
@@ -208,13 +214,24 @@ class ExamRunnerTests(unittest.TestCase):
             self.assertEqual(result["submitted"], 2)
             self.assertEqual(runner.answer_quiz.call_count, 2)
             self.assertEqual(runner.sleep.call_count, 3)
-            self.assertTrue(all(call.args == (.1,) for call in runner.sleep.call_args_list))
+            self.assertTrue(all(call.args == (.07,) for call in runner.sleep.call_args_list))
 
-    def test_jump_timeout_and_stop_never_click_next(self):
+    def test_custom_poll_is_used_after_final_recheck_failure(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            answer = MagicMock(side_effect=[ReadError("page changed during recheck"), {"click_sent": True}])
+            runner = self.runner(tmp, poll_seconds=.25, answer_quiz=answer)
+            runner.sleep = MagicMock()
+            with patch("exam_tasks.read_for_answer", return_value=source(20)[0].read()):
+                result = runner.answer_questions()
+            self.assertEqual(result["submitted"], 1)
+            self.assertEqual(answer.call_count, 2)
+            runner.sleep.assert_called_once_with(.25)
+
+    def test_rewind_timeout_and_stop_never_click_next(self):
         with tempfile.TemporaryDirectory() as tmp:
             runner = self.runner(tmp)
-            with patch("exam_tasks.read_for_answer", side_effect=[source(1)[0].read(), source(3)[0].read()]):
-                with self.assertRaisesRegex(QuizError, "题号跳变"):
+            with patch("exam_tasks.read_for_answer", side_effect=[source(2)[0].read(), source(1)[0].read()]):
+                with self.assertRaisesRegex(QuizError, "题号倒退"):
                     runner.answer_questions()
             self.assertEqual(runner.answer_quiz.call_count, 1)
             runner = self.runner(tmp)
@@ -226,6 +243,59 @@ class ExamRunnerTests(unittest.TestCase):
             with self.assertRaises(DailyStopped):
                 runner.answer_questions()
             runner.answer_quiz.assert_not_called()
+
+    def test_actual_resume_dialogue_accepts_both_parenthesis_styles(self):
+        original = resume_npc()
+        for label in ("乡试(未完成)", "乡试（未完成）"):
+            with self.subTest(label=label):
+                current = DailyView(original.frame, [replace(b, text=label) if b.text == "乡试(未完成)" else b
+                                                    for b in original.blocks])
+                self.assertEqual(accept_exam(current), original.blocks[1].box)
+
+    def test_resume_opens_current_question_directly_or_after_notice(self):
+        for has_notice in (False, True):
+            with self.subTest(has_notice=has_notice), tempfile.TemporaryDirectory() as tmp:
+                runner = self.runner(tmp)
+                runner.sleep = MagicMock()
+                resume = resume_npc()
+                question = view(("第9/20题：继续答题", (250, 171, 200, 17)))
+                confirmation = notice()
+                runner.read = MagicMock(side_effect=([resume, confirmation, confirmation, question]
+                                                    if has_notice else [resume, question]))
+                self.assertIs(runner.prepare_exam(resume), question)
+                self.assertEqual(runner.session.click.call_count, 2 if has_notice else 1)
+                self.assertEqual(runner.read.call_count, 4 if has_notice else 2)
+                x, y = runner.session.click.call_args_list[0].args
+                left, top, width, height = resume.blocks[1].box
+                self.assertTrue(left < x < left + width)
+                self.assertTrue(top < y < top + height)
+
+    def test_exam_entry_relocates_from_initial_to_resume_option_after_pause(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runner = self.runner(tmp)
+            runner.sleep = MagicMock()
+            resume = resume_npc()
+            runner.read = MagicMock(return_value=resume)
+            runner.tap_target(npc(), accept_exam)
+            x, y = runner.session.click.call_args.args
+            left, top, width, height = resume.blocks[1].box
+            self.assertTrue(left < x < left + width)
+            self.assertTrue(top < y < top + height)
+
+    def test_resume_rejects_wrong_npc_duplicate_target_and_changed_dialogue(self):
+        bad_pages = (view(("省试考官", (625, 180, 90, 20)), ("乡试(未完成)", (620, 295, 100, 20))),
+                     view(("乡试考官", (625, 180, 90, 20)), ("乡试(已完成)", (620, 295, 100, 20))),
+                     view(("乡试考官", (625, 180, 90, 20)), ("乡试(未完成)", (620, 295, 100, 20)),
+                          ("乡试(未完成)", (620, 340, 100, 20))))
+        for page in bad_pages:
+            with self.subTest(blocks=page.blocks), tempfile.TemporaryDirectory() as tmp:
+                runner = self.runner(tmp)
+                runner.sleep = MagicMock()
+                runner.read = MagicMock(return_value=page)
+                with self.assertRaises(QuizError):
+                    runner.tap_target(resume_npc(), accept_exam)
+                runner.read.assert_called_once_with()
+                runner.session.click.assert_not_called()
 
     def test_calibrated_entry_npc_and_notice_targets(self):
         collapsed = activity(("科举", (260, 192, 38, 17)))
@@ -358,6 +428,14 @@ class ExamRunnerTests(unittest.TestCase):
 
 
 class ExamBackendTests(unittest.TestCase):
+    def test_invalid_pacing_is_rejected_before_accessing_the_device(self):
+        backend = DeviceBackend()
+        for pause, poll in (((.4, .1), .1), ((.1, .3), 0.)):
+            with self.subTest(pause=pause, poll=poll), patch.object(backend, "_need_session") as need_session:
+                with self.assertRaises(QuizError):
+                    backend.auto_exam(should_stop=lambda: False, input_pause_seconds=pause, poll_seconds=poll)
+                need_session.assert_not_called()
+
     def test_real_shared_submission_loop_waits_for_delayed_refresh(self):
         first, first_fields = source(19)
         second, second_fields = source(20, overrides={"question": [
@@ -411,10 +489,17 @@ class ExamBackendTests(unittest.TestCase):
             observation = reader.read()
             with patch("gui_backend.ExamRunner") as factory, patch.object(backend, "answer", return_value={"click_sent": True}) as answer:
                 factory.return_value.run.side_effect = lambda: factory.call_args.kwargs["answer_quiz"](observation)
+                backend.auto_exam(should_stop=lambda: False)
+                self.assertEqual(answer.call_args.kwargs["input_pause_seconds"], (.1, .3))
+                self.assertTrue(answer.call_args.kwargs["overlap_input_pause"])
+                self.assertEqual(factory.call_args.kwargs["poll_seconds"], .1)
                 backend.auto_exam(should_stop=lambda: False, random_percentage=40, use_ai=True,
                                   model="test-model", api_key="test-only", base_url="https://api.example.invalid/v1",
-                                  allow_trial=True, max_daily_calls=7)
-                self.assertEqual(answer.call_args.kwargs["input_pause_seconds"], (0, 0))
+                                  allow_trial=True, max_daily_calls=7, input_pause_seconds=(.15, .45), poll_seconds=.07)
+                self.assertEqual(answer.call_args.kwargs["input_pause_seconds"], (.15, .45))
+                self.assertTrue(answer.call_args.kwargs["overlap_input_pause"])
+                self.assertEqual(factory.call_args.kwargs["poll_seconds"], .07)
+                self.assertTrue(answer.call_args.kwargs["fallback_to_random"])
                 self.assertEqual(answer.call_args.kwargs["random_percentage"], 40)
                 self.assertTrue(answer.call_args.kwargs["use_ai"])
                 self.assertEqual(answer.call_args.kwargs["max_daily_calls"], 7)

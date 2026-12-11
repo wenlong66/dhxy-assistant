@@ -454,7 +454,7 @@ def answer_once(reader, session, store: QuizStore, *, provider=None, execute=Fal
                 layout_confirmed=False, allow_trial=False, max_daily_calls=30, random_answer=False,
                 receipt_dir: Path = Path("data/receipts"), sleep=time.sleep,
                 should_stop=None, expected_view_token=None, random_percentage=None, initial_observation=None,
-                input_pause_seconds=INPUT_PAUSE_SECONDS, overlap_input_pause=False):
+                input_pause_seconds=INPUT_PAUSE_SECONDS, overlap_input_pause=False, fallback_to_random=False):
     def require_active():
         if should_stop is not None and should_stop():
             raise QuizError("Operation cancelled; no game click sent.")
@@ -467,11 +467,21 @@ def answer_once(reader, session, store: QuizStore, *, provider=None, execute=Fal
     require_active()
     if expected_view_token is not None and first.question.view_token != expected_view_token:
         raise ReadError("题目已切换，当前提交取消；未调用 AI 或点击游戏。")
-    decision = store.resolve(first.question, provider, allow_trial=allow_trial,
-                             max_daily_calls=max_daily_calls, random_answer=random_answer,
-                             random_percentage=random_percentage)
+    try:
+        decision = store.resolve(first.question, provider, allow_trial=allow_trial,
+                                 max_daily_calls=max_daily_calls, random_answer=random_answer,
+                                 random_percentage=random_percentage)
+    except QuizError:
+        if not fallback_to_random:
+            raise
+        decision = None
     require_active()  # Especially important after the potentially slow, paid API request.
+    is_fallback = fallback_to_random and (decision is None or not decision.can_submit)
+    if is_fallback:
+        decision = store.resolve(first.question, random_answer=True)
     result = {"decision": decision.to_dict(), "click_sent": False, "outcome": "not_submitted"}
+    if is_fallback:
+        result = {**result, "fallback_reason": "乡试正常策略未获得可提交答案，改用随机答案继续，不重试AI。"}
     if not execute or not decision.can_submit:
         return result
     require_active()
@@ -514,7 +524,15 @@ def answer_once(reader, session, store: QuizStore, *, provider=None, execute=Fal
         raise
     result.update(click_sent=True, outcome="awaiting_manual_feedback", receipt=str(receipt))
     write_json(receipt, result)
-    result = {**result, "outcome": record_revealed_feedback(session, store, final, decision.attempt_id, label,
-                                                          sleep=sleep, require_active=require_active)}
+    try:
+        outcome = record_revealed_feedback(session, store, final, decision.attempt_id, label,
+                                          sleep=sleep, require_active=require_active)
+        result = {**result, "outcome": outcome}
+    except QuizError:
+        if not fallback_to_random:
+            raise
+        require_active()
+        # A timed exam keeps an already sent click; an unreadable feedback frame must not repeat it.
+        result = {**result, "feedback_error": "本题已提交，反馈处理未完成；不补点，继续检查下一题。"}
     write_json(receipt, result)
     return result

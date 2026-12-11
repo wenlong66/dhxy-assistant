@@ -68,7 +68,9 @@ def township_card(view):
 def accept_exam(view):
     if not npc_visible(view):
         raise QuizError("未确认乡试考官，未点击对话。")
-    return view.find("我就是来考的", DIALOG)
+    resume_option = "乡试（未完成）"
+    option = resume_option if compact(resume_option) in view.text(DIALOG) else "我就是来考的"
+    return view.find(option, DIALOG)
 
 
 def agree_notice(view):
@@ -79,10 +81,12 @@ def agree_notice(view):
 
 
 class ExamRunner(DailyRunner):
-    def __init__(self, session, runtime_dir, should_stop, on_result=None, *, quiz_reader, answer_quiz):
+    def __init__(self, session, runtime_dir, should_stop, on_result=None, *, quiz_reader, answer_quiz,
+                 poll_seconds=NEXT_QUESTION_POLL_SECONDS):
         super().__init__(session, runtime_dir, should_stop, on_result, answer_quiz=answer_quiz)
         self.folder = runtime_dir / "exam"
         self.quiz_reader = quiz_reader
+        self.poll_seconds = poll_seconds
 
     def tap_target(self, view, locate):
         self.check_stop()
@@ -130,33 +134,45 @@ class ExamRunner(DailyRunner):
 
     def answer_questions(self):
         submitted = last_number = 0
+        last_error = "尚未识别到可确认题号、标签和按钮的题面。"
         deadline = time.monotonic() + NEXT_QUESTION_TIMEOUT_SECONDS
         while True:
             self.check_stop()
             if time.monotonic() >= deadline:
-                raise QuizError("乡试点击生效或刷新下一题超时，已暂停，未重复点击旧题。")
+                raise QuizError("乡试等待可安全提交的新题超时（20秒），未盲点或重复提交：" + last_error)
             try:
                 observation = read_for_answer(self.quiz_reader)
-            except ReadError:
-                self.sleep(NEXT_QUESTION_POLL_SECONDS)
+            except ReadError as exc:
+                if str(exc) != last_error:
+                    self.emit("乡试题面暂未确认，继续识别：" + str(exc))
+                last_error = str(exc)
+                self.sleep(self.poll_seconds)
                 continue
             self.check_stop()
             self.view = DailyView(observation.frame, [], observation.captured_at)
             number = int(re.match(r"^第\s*(\d+)\s*/\s*20\s*题", observation.question.stem)[1])
-            if last_number and number not in (last_number, last_number + 1):
-                raise QuizError("乡试题号跳变，已暂停，未点击。")
+            if last_number and number < last_number:
+                raise QuizError("乡试题号倒退或已进入另一轮，未点击。")
             if number == last_number:
-                self.sleep(NEXT_QUESTION_POLL_SECONDS)
+                last_error = f"第{number}/20题已提交，仍未刷新；防重保护未追加点击。"
+                self.sleep(self.poll_seconds)
                 continue
+            if last_number and number > last_number + 1:
+                self.emit(f"乡试已前进到第{number}/20题，按新截图继续，不回点旧题。")
             try:
                 result = self.answer_quiz(observation)
-            except ReadError:
-                self.sleep(NEXT_QUESTION_POLL_SECONDS)
+            except ReadError as exc:
+                last_error = str(exc)
+                deadline = time.monotonic() + NEXT_QUESTION_TIMEOUT_SECONDS
+                self.sleep(self.poll_seconds)
                 continue
             self.reader.invalidate()
             self.check_stop()
             if not result.get("click_sent"):
                 raise QuizError("乡试本题没有可提交答案，已暂停。")
+            for key in ("fallback_reason", "feedback_error"):
+                if result.get(key):
+                    self.emit(result[key])
             submitted += 1
             last_number = number
             self.emit(f"乡试已提交 {number}/{EXAM_TOTAL} 题，等待游戏刷新后立即处理下一题。")

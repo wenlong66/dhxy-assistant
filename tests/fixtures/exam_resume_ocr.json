@@ -1,0 +1,21 @@
+{
+  "note": "Sanitized native OCR from the failed township resume dialogue. Only the examiner title and two dialogue options are retained; boxes use the 834x470 reference frame.",
+  "reference_size": [834, 470],
+  "blocks": [
+    {
+      "text": "乡试考官",
+      "score": 0.997769,
+      "box": [633.84, 178.07777777777778, 61.5075, 17.233333333333334]
+    },
+    {
+      "text": "乡试(未完成)",
+      "score": 0.984684,
+      "box": [620.80875, 293.4888888888889, 86.5275, 19.844444444444445]
+    },
+    {
+      "text": "才疏学浅，在下告辞",
+      "score": 0.998338,
+      "box": [591.0975, 343.1, 146.9925, 18.8]
+    }
+  ]
+}

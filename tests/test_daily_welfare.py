@@ -1,4 +1,5 @@
 """Synthetic states plus button crops; no device access or OCR calibration claims."""
+import random
 import tempfile
 import unittest
 from pathlib import Path
@@ -8,7 +9,7 @@ import numpy as np
 
 from daily_tasks import Card, DailyRunner, DailyStopped, DailyView
 from daily_welfare import (CARD_FLIP_WAIT_SECONDS, CLOSE_BUTTON, DONATE_BUTTON, DRAW_CARDS,
-                           DRAW_CLOSE_BUTTON, DRAW_GRID, FIRST_ITEM, NAME, PLUS_BUTTON,
+                           DRAW_CLOSE_BUTTON, DRAW_GRID, FIRST_ITEM_TEXT, NAME, PLUS_BUTTON,
                            SELECTED_EDGE, DailyWelfare, donate_target, donation_card,
                            draw_card, draw_target, expand_target, first_item_target, plus_target, template)
 from quiz_core import QuizError
@@ -55,7 +56,7 @@ class DailyWelfareTests(unittest.TestCase):
                     expand_target(activity)
                 self.assertEqual(plus_target(view("overview", scale=scale)), PLUS_BUTTON)
                 selected = view("selection", selected=True, scale=scale)
-                self.assertEqual(first_item_target(selected), FIRST_ITEM)
+                self.assertEqual(first_item_target(selected), FIRST_ITEM_TEXT)
                 self.assertEqual(donate_target(selected), DONATE_BUTTON)
                 with self.assertRaises(QuizError):
                     donate_target(view("selection", scale=scale))
@@ -64,6 +65,76 @@ class DailyWelfareTests(unittest.TestCase):
             blocks = [TextBlock(count if "日次数" in b.text else b.text, b.score, b.box) for b in activity.blocks]
             with self.assertRaisesRegex(QuizError, "日次数未读清"):
                 donation_card(DailyView(activity.frame, blocks))
+
+    def test_item_selection_clicks_name_band_never_icon_at_two_scales(self):
+        icon_box = (356, 138, 44, 44)
+        for scale in (1, 2):
+            with self.subTest(scale=scale), tempfile.TemporaryDirectory() as folder:
+                session = MagicMock()
+                runner = DailyRunner(session, Path(folder), lambda: False)
+                seeded = random.Random(7)
+                with patch.object(runner, "read", side_effect=lambda: view("selection", scale=scale)) as read, \
+                        patch.object(runner, "sleep") as sleep, \
+                        patch("quiz_vision.random.randint", side_effect=seeded.randint), \
+                        patch("daily_tasks.random.uniform", side_effect=seeded.uniform):
+                    for _ in range(32):
+                        DailyWelfare(runner).tap(view("selection", scale=scale), first_item_target)
+                points = [call.args for call in session.click.call_args_list]
+                self.assertEqual(len(points), 32)
+                self.assertEqual(read.call_count, 32)
+                self.assertEqual(sleep.call_count, 32)
+                self.assertGreater(len(set(points)), 1)
+                nx, ny, nw, nh = FIRST_ITEM_TEXT
+                ix, iy, iw, ih = icon_box
+                for x, y in points:
+                    self.assertTrue(nx*scale < x < (nx+nw)*scale)
+                    self.assertTrue(ny*scale < y < (ny+nh)*scale)
+                    self.assertFalse(ix*scale <= x < (ix+iw)*scale and iy*scale <= y < (iy+ih)*scale)
+                self.assertTrue(all(.3 <= call.args[0] <= 1 for call in sleep.call_args_list))
+
+    def test_item_selection_exact_1600x900_clicks_only_below_icon(self):
+        base = view("selection")
+        factors = (1600/834, 900/470)*2
+        blocks = [TextBlock(b.text, b.score, tuple(v*f for v, f in zip(b.box, factors)))
+                  for b in base.blocks]
+
+        def native_view():
+            return DailyView(np.zeros((900, 1600, 3), dtype=np.uint8), blocks)
+
+        with tempfile.TemporaryDirectory() as folder:
+            session = MagicMock()
+            runner = DailyRunner(session, Path(folder), lambda: False)
+            seeded = random.Random(7)
+            with patch.object(runner, "read", side_effect=native_view) as read, \
+                    patch.object(runner, "sleep"), \
+                    patch("quiz_vision.random.randint", side_effect=seeded.randint):
+                for _ in range(32):
+                    DailyWelfare(runner).tap(native_view(), first_item_target)
+            points = [call.args for call in session.click.call_args_list]
+            self.assertEqual(len(points), 32)
+            self.assertEqual(read.call_count, 32)
+            self.assertGreater(len(set(points)), 1)
+            for x, y in points:
+                self.assertTrue(649 < x < 802 and 345 < y < 403)
+                self.assertFalse(682 <= x < 768 and 264 <= y < 349)
+
+    def test_item_selection_stop_stale_page_name_or_size_change_during_pause_never_clicks(self):
+        for scenario in ("stop", "stale", "changed", "renamed", "resized"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as folder:
+                session = MagicMock()
+                runner = DailyRunner(session, Path(folder), lambda: scenario == "stop" and runner.sleep.called)
+                runner.sleep = MagicMock()
+                fresh = view("overview" if scenario == "changed" else "selection",
+                             scale=2 if scenario == "resized" else 1)
+                if scenario == "stale":
+                    fresh = DailyView(fresh.frame, fresh.blocks, captured_at=0)
+                if scenario == "renamed":
+                    fresh = DailyView(fresh.frame, [TextBlock("其他道具" if b.text == "护甲符" else b.text,
+                                      b.score, b.box) for b in fresh.blocks])
+                with patch.object(runner, "read", return_value=fresh):
+                    with self.assertRaises((QuizError, DailyStopped)):
+                        DailyWelfare(runner).tap(view("selection"), first_item_target)
+                session.click.assert_not_called()
 
     def test_one_donation_and_completed_entry_is_skipped(self):
         runner = MagicMock()

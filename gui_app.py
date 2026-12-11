@@ -384,10 +384,10 @@ class MainWindow(QMainWindow):
         self.quiz_pause_min.setAccessibleName("提交前最小等待秒数")
         self.quiz_pause_max.setAccessibleName("提交前最大等待秒数")
         self.quiz_poll_interval.setAccessibleName("旧题未刷新时的检查间隔秒数")
-        pacing_note = "自动答题、日常大理寺和200环的等待预算，范围0–5秒；从首帧截图计时，扣除识题、查答案耗时。手动单题和科举快答不变。"
+        pacing_note = "自动答题、日常大理寺、200环和科举乡试的等待预算，范围0–5秒；从首帧截图计时，扣除识题、查答案耗时，只补剩余等待。手动单题不变。"
         for spin in (self.quiz_pause_min, self.quiz_pause_max):
             spin.setToolTip(pacing_note)
-        self.quiz_poll_interval.setToolTip("旧题未刷新或识题校验失败后，额外等待0.05–2秒再检查；新题已识别则立即继续。仅用于自动答题、大理寺和200环答题，不改导航、战斗或乡试节奏。")
+        self.quiz_poll_interval.setToolTip("旧题未刷新或识题校验失败后，额外等待0.05–2秒再检查；新题已识别则立即继续。用于自动答题、大理寺、200环答题和科举乡试，不改导航或战斗节奏。")
         options_l.addLayout(ai_form)
         self.ai_enabled.toggled.connect(lambda _: self._refresh_controls())
         self.random_answer.toggled.connect(lambda _: self._refresh_controls())
@@ -718,7 +718,7 @@ class MainWindow(QMainWindow):
 
     def start_exam(self):
         try:
-            options = self.quiz_options()
+            options = {**self.quiz_options(), **self.quiz_pacing_options()}
         except QuizError as exc:
             self.log(str(exc))
             return

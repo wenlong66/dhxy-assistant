@@ -246,7 +246,7 @@ class DeviceBackend:
                allow_trial=False, layout_confirmed=False, max_daily_calls=30,
                random_answer=False, should_stop: Callable[[], bool] | None = None,
                expected_view_token=None, random_percentage=0, reader=None, initial_observation=None,
-               input_pause_seconds=INPUT_PAUSE_SECONDS, overlap_input_pause=False) -> dict:
+               input_pause_seconds=INPUT_PAUSE_SECONDS, overlap_input_pause=False, fallback_to_random=False) -> dict:
         session, cfg = self._need_session()
         percentage = 100 if random_answer else random_percentage
         use_ai = use_ai and percentage != 100
@@ -269,7 +269,7 @@ class DeviceBackend:
                                receipt_dir=cfg["runtime_dir"] / "receipts",
                                should_stop=should_stop, expected_view_token=expected_view_token,
                                initial_observation=initial_observation, input_pause_seconds=input_pause_seconds,
-                               overlap_input_pause=overlap_input_pause)
+                               overlap_input_pause=overlap_input_pause, fallback_to_random=fallback_to_random)
         finally:
             session.execute = False
             store.close()
@@ -448,7 +448,9 @@ class DeviceBackend:
             session.execute = False
 
     def auto_exam(self, *, should_stop, on_result=None, use_ai=False, model="", api_key="", base_url=None,
-                  random_answer=False, allow_trial=False, max_daily_calls=30, random_percentage=0) -> dict:
+                  random_answer=False, allow_trial=False, max_daily_calls=30, random_percentage=0,
+                  input_pause_seconds=AUTO_ANSWER_INPUT_PAUSE_SECONDS, poll_seconds=AUTO_ANSWER_POLL_SECONDS) -> dict:
+        input_pause_seconds, poll_seconds = validate_quiz_pacing(input_pause_seconds, poll_seconds)
         session, cfg = self._need_session()
         reader = ExamQuizReader(session, cfg["account_scope"])
 
@@ -456,7 +458,8 @@ class DeviceBackend:
             try:
                 return self.answer(execute=True, layout_confirmed=True, should_stop=should_stop, reader=reader,
                                    expected_view_token=observation.question.view_token,
-                                   initial_observation=observation, input_pause_seconds=(0, 0),
+                                   initial_observation=observation, input_pause_seconds=input_pause_seconds,
+                                   overlap_input_pause=True, fallback_to_random=True,
                                    random_answer=random_answer, random_percentage=random_percentage,
                                    use_ai=use_ai, model=model, api_key=api_key, base_url=base_url,
                                    allow_trial=allow_trial, max_daily_calls=max_daily_calls)
@@ -466,7 +469,7 @@ class DeviceBackend:
         session.execute = True
         try:
             return ExamRunner(session, cfg["runtime_dir"], should_stop, on_result,
-                              quiz_reader=reader, answer_quiz=answer_quiz).run()
+                              quiz_reader=reader, answer_quiz=answer_quiz, poll_seconds=poll_seconds).run()
         finally:
             session.execute = False
 

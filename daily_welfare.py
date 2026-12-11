@@ -59,7 +59,6 @@ DRAW_CLOSE_BUTTON = (715, 44, 34, 34)
 CARD_FLIP_WAIT_SECONDS = 8
 TITLE = (365, 66, 115, 26)
 SELECTION_TITLE = (420, 98, 230, 27)
-FIRST_ITEM = (338, 129, 80, 96)
 FIRST_ITEM_TEXT = (338, 180, 80, 30)
 SELECTED_EDGE = (340, 135, 6, 84)
 SELECTED_BGR_LOWER = (90, 130, 0)
@@ -140,10 +139,16 @@ def donation_visible(view):
     return welfare_expanded(view) and "街坊捐献" in visible_welfare_titles(view)
 
 
+class WelfareHeaderMissing(QuizError):
+    pass
+
+
 def expand_target(view):
-    require_welfare(view)
     if welfare_expanded(view):
         raise QuizError("每日福利在等待期间已展开，未重复点击。")
+    if daily_tab_selected(view) and not any(compact(b.text).rstrip("!！") == NAME for b in view.inside(HEADER)):
+        raise WelfareHeaderMissing("已确认普通日常页，未找到每日福利入口。")
+    require_welfare(view)
     return view.find(NAME, HEADER)
 
 
@@ -313,7 +318,8 @@ def first_item_target(view):
         raise QuizError("未确认街坊捐献道具选择页，未选择道具。")
     # shortcut: the first item is 护甲符 in the supplied layout; recalibrate if the item grid changes.
     view.find("护甲符", FIRST_ITEM_TEXT)
-    return FIRST_ITEM
+    # The icon opens item details; select the name band below it instead.
+    return FIRST_ITEM_TEXT
 
 
 def selection_ready(view):
@@ -521,7 +527,11 @@ class DailyWelfare:
                 handled = handled | {title}
                 performed = performed or acted
                 continue
-            view = self.list_view(view)
+            try:
+                view = self.list_view(view)
+            except WelfareHeaderMissing as exc:
+                self.runner.emit(f"{exc} 按已完成跳过福利，继续其他所选日常。")
+                return performed
             for block in sorted(view.inside(TABLE), key=lambda b: (b.box[1], b.box[0])):
                 title = compact(block.text)
                 if title not in tasks or title in handled:
