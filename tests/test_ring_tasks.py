@@ -535,6 +535,20 @@ class RingRunnerTests(unittest.TestCase):
         self.session.click.assert_called_once()
         self.runner.save.assert_not_called()
 
+    def test_quiz_context_only_receives_confirmed_forward_progress(self):
+        hidden = screen(count=12)
+        hidden = DailyView(hidden.frame, [TextBlock("200环任务链（*", .99, b.box)
+                                         if b.text.startswith("200环") else b for b in hidden.blocks])
+        scenes = iter((screen(count=12), screen(count=12), screen(count=12), hidden,
+                       screen("quiz", count=187)))
+        self.runner.read = lambda: next(scenes)
+        self.runner.on_quiz_progress = MagicMock()
+        self.runner.answer_quiz = MagicMock(side_effect=lambda: setattr(self.runner, "should_stop", lambda: True))
+        self.assertEqual(self.runner.run()["reason"], "stopped")
+        self.assertEqual([c.args for c in self.runner.on_quiz_progress.call_args_list], [(12,), (187,)])
+        self.runner.answer_quiz.assert_called_once()
+        self.session.click.assert_called_once()
+
     def test_suspected_purchase_or_team_stall_warns_without_extra_input(self):
         self.feed("world")
         result = self.runner.run()

@@ -49,6 +49,36 @@ def book_view(kind="npc", scale=1, *, replace_text=None, enabled=True):
     return DailyView(frame, blocks)
 
 
+def medicine_view(scale=1, *, replace_text=None, enabled=True, age=0):
+    image = Image.new("RGB", (1600, 900))
+    image.paste(Image.open(FIXTURES / "ring_medicine_handin.png").convert("RGB"), (680, 112))
+    frame = np.asarray(image)[:, :, ::-1]
+    if not enabled:
+        yy, xx = np.indices(frame.shape[:2])
+        mask = (xx >= 865) & (xx < 1105) & (yy >= 660) & (yy < 745)
+        frame = np.where(mask[..., None], 120, frame).astype(np.uint8)
+    frame = np.repeat(np.repeat(frame, scale, axis=0), scale, axis=1)
+    fields = (("上交物品", (360, 62, 108, 24)), ("药品", (380, 109, 37, 18)),
+              ("千年熊胆", (452, 113, 62, 17)), ("上交数量", (379, 317, 60, 18)),
+              ("1", (533, 322, 7, 12)), ("上交", (489, 360, 53, 20)))
+    replace_text = replace_text or {}
+    blocks = [TextBlock(replace_text.get(text, text), .999,
+                        (box[0] * 1600 / 834 * scale, box[1] * 900 / 470 * scale,
+                         box[2] * 1600 / 834 * scale, box[3] * 900 / 470 * scale))
+              for text, box in fields if replace_text.get(text, text) is not None]
+    return DailyView(frame, blocks, captured_at=time.monotonic() - age)
+
+
+def medicine_next_screen(kind="world", count=200, scale=1):
+    original = screen(kind, count=count)
+    frame = np.zeros((900 * scale, 1600 * scale, 3), dtype=np.uint8)
+    blocks = [TextBlock(b.text, b.score, (b.box[0] * 1600 / 834 * scale,
+                                        b.box[1] * 900 / 470 * scale,
+                                        b.box[2] * 1600 / 834 * scale,
+                                        b.box[3] * 900 / 470 * scale)) for b in original.blocks]
+    return DailyView(frame, blocks)
+
+
 def navigation_view(events=False, *, kind="world"):
     original = events_screen() if events else screen(kind)
     yy, xx = np.indices((466, 830))
@@ -116,6 +146,112 @@ class RingSkillBookTests(unittest.TestCase):
         self.assertEqual(self.runner.run()["reason"], "completed")
         assert_clicks_in_boxes(self, [normalized_click(self.session.click.call_args.args)], SUBMIT)
 
+    def test_medicine_remaining_five_seconds_submits_once_and_waits_for_page_exit(self):
+        for scale in (1, 2):
+            with self.subTest(scale=scale):
+                self.session.click.reset_mock()
+                started, clicked_at, captured_at = self.now, [], []
+                self.session.click.side_effect = lambda *_: clicked_at.append(self.now)
+                scenes = iter(("medicine", "medicine", "medicine", "world"))
+
+                def read():
+                    captured_at.append(self.now)
+                    return medicine_next_screen(scale=scale) if next(scenes) == "world" else medicine_view(scale)
+
+                self.runner.read = read
+                with patch("ring_tasks.random.uniform", return_value=.3):
+                    self.assertEqual(self.runner.run()["reason"], "completed")
+                self.assertAlmostEqual(clicked_at[0] - started, 5.3)
+                self.assertAlmostEqual(captured_at[1] - started, 5)
+                self.assertAlmostEqual(captured_at[3] - clicked_at[0], 1)
+                self.session.click.assert_called_once()
+                point = self.session.click.call_args.args
+                assert_clicks_in_boxes(self, [(point[0] * 834 / (1600 * scale),
+                                               point[1] * 470 / (900 * scale))], SUBMIT)
+                self.session.swipe.assert_not_called()
+
+    def test_medicine_auto_closing_during_wait_or_random_pause_never_clicks(self):
+        for during_pause in (False, True):
+            with self.subTest(during_pause=during_pause):
+                self.session.click.reset_mock()
+                views = (medicine_view(), medicine_view(), medicine_next_screen()) if during_pause else (
+                    medicine_view(), medicine_next_screen())
+                self.feed(*views)
+                self.assertEqual(self.runner.run()["reason"], "completed")
+                self.session.click.assert_not_called()
+
+    def test_medicine_changed_fields_or_disabled_button_cancel_fallback(self):
+        for replace_text, enabled, scale in (
+                ({"千年熊胆": "海蓝石"}, True, 1), ({"药品": "其他"}, True, 1),
+                ({"1": "2"}, True, 1), ({"上交": None}, True, 1),
+                ({"上交物品": None}, True, 1), ({}, False, 1), ({}, True, 2)):
+            for during_pause in (False, True):
+                with self.subTest(fields=replace_text, enabled=enabled, scale=scale, pause=during_pause):
+                    self.session.click.reset_mock()
+                    changed = medicine_view(scale, replace_text=replace_text, enabled=enabled)
+                    views = (medicine_view(), medicine_view(), changed) if during_pause else (
+                        medicine_view(), changed)
+                    self.feed(*views)
+                    with self.assertRaises(QuizError):
+                        self.runner.run()
+                    self.session.click.assert_not_called()
+
+    def test_medicine_fallback_still_open_after_submit_never_repeats(self):
+        self.runner.read = MagicMock(side_effect=medicine_view)
+        with self.assertRaisesRegex(QuizError, "未重复上交"):
+            self.runner.run()
+        self.session.click.assert_called_once()
+
+    def test_medicine_stop_during_five_second_wait_does_not_capture_or_click(self):
+        deadline = self.now + 2
+        self.runner.should_stop = lambda: self.now >= deadline
+        self.runner.read = MagicMock(side_effect=medicine_view)
+        self.assertEqual(self.runner.run()["reason"], "stopped")
+        self.assertEqual(self.runner.read.call_count, 1)
+        self.session.click.assert_not_called()
+
+    def test_medicine_stale_initial_or_recheck_frame_never_clicks(self):
+        for index in range(3):
+            with self.subTest(index=index):
+                self.feed(*(medicine_view(age=11 if position == index else 0) for position in range(3)))
+                with self.assertRaisesRegex(QuizError, "过期"):
+                    self.runner.run()
+                self.session.click.assert_not_called()
+
+    def test_medicine_stop_during_random_pause_does_not_capture_or_click(self):
+        deadline = self.now + 5.1
+        self.runner.should_stop = lambda: self.now >= deadline
+        self.runner.read = MagicMock(side_effect=medicine_view)
+        with patch("ring_tasks.random.uniform", return_value=.3):
+            self.assertEqual(self.runner.run()["reason"], "stopped")
+        self.assertEqual(self.runner.read.call_count, 2)
+        self.session.click.assert_not_called()
+
+    def test_medicine_wait_counts_from_first_frame_and_keeps_random_pause(self):
+        for delay in (.3, .6, 1.):
+            with self.subTest(delay=delay):
+                self.session.click.reset_mock()
+                started = self.now
+                initial = medicine_view(age=2)
+                self.runner.read = MagicMock(side_effect=lambda: (
+                    medicine_next_screen() if self.session.click.called else medicine_view()))
+                with patch("ring_tasks.random.uniform", return_value=delay) as pause:
+                    self.runner.hand_in_medicine(initial)
+                pause.assert_called_once_with(.3, 1.)
+                self.assertAlmostEqual(self.now - started, 3 + delay + 1)
+                self.session.click.assert_called_once()
+
+    def test_medicine_missing_title_with_background_tracker_never_clicks(self):
+        popup = medicine_view(replace_text={"上交物品": None})
+        background = medicine_next_screen(count=168)
+        blocks = [TextBlock(b.text, b.score, (b.box[0] * 1600 / 834, b.box[1] * 900 / 470,
+                                             b.box[2] * 1600 / 834, b.box[3] * 900 / 470))
+                  for b in [*popup.blocks, *background.blocks]]
+        self.feed(medicine_view(), DailyView(popup.frame, blocks))
+        with self.assertRaisesRegex(QuizError, "未确认"):
+            self.runner.run()
+        self.session.click.assert_not_called()
+
     def test_automatic_medicine_handin_is_observed_then_quiz_uses_shared_answerer(self):
         medicine = book_view("popup", replace_text={
             "技能": "药品", "帐饮东都": "海蓝石",
@@ -123,7 +259,7 @@ class RingSkillBookTests(unittest.TestCase):
             "【类型】召唤兽技能书": None, "【品阶】普通": None,
         })
         self.runner.answer_quiz = MagicMock(return_value={"click_sent": True})
-        self.feed(medicine, medicine, screen("quiz", count=168), screen(count=200))
+        self.feed(medicine, medicine, navigation_view(kind="quiz"), screen(count=200))
         self.assertEqual(self.runner.run()["reason"], "completed")
         self.runner.answer_quiz.assert_called_once_with()
         self.session.click.assert_not_called()

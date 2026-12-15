@@ -456,7 +456,8 @@ class DeviceBackend:
         session.execute = True
         try:
             return RingRunner(session, cfg["runtime_dir"], should_stop, on_result,
-                              answer_quiz=answer_quiz, on_quiz_retry=confirm_retry, quiz_poll_seconds=poll_seconds).run()
+                              answer_quiz=answer_quiz, on_quiz_retry=confirm_retry, quiz_poll_seconds=poll_seconds,
+                              on_quiz_progress=reader.set_ring_progress).run()
         finally:
             session.execute = False
 

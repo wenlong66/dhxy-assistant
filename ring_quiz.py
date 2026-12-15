@@ -60,6 +60,18 @@ class RingQuizReader:
         self.retry_instance = None
         self.previous_question = None
         self.previous_observation = None
+        self.ring_progress = None
+
+    def set_ring_progress(self, progress):
+        if type(progress) is not int or not 1 <= progress <= 200:
+            raise QuizError("200环答题实例的环数无效，未开放提交。")
+        if self.ring_progress is not None and progress < self.ring_progress:
+            raise QuizError("200环进度倒退，未开放新的答题实例。")
+        if progress == self.ring_progress:
+            return
+        self.ring_progress = progress
+        self.previous_question = self.previous_observation = None
+        self.retry_token = self.retry_instance = None
 
     def confirm_retry(self):
         """Called only after a calibrated failed-answer dialogue was dismissed and recaptured."""
@@ -155,10 +167,11 @@ class RingQuizReader:
             except ReadError:
                 pass
         question = observation.question
-        # shortcut: identical popups share a daily instance until a calibrated failure confirms a retry.
+        # Confirmed ring progress separates repeated questions; unknown progress keeps the legacy guard.
+        context = ["ring200", self.ring_progress] if self.ring_progress is not None else []
         instance = digest([game_day(), self.scope, self.session.address,
                            normalize(question.stem).replace("*", "") or question.visual_token,
-                           sorted(normalize(value) for _, value in question.options)])
+                           sorted(normalize(value) for _, value in question.options), *context])
         if self.retry_token is not None:
             if self.retry_instance is None:
                 self.retry_instance = instance
@@ -169,7 +182,7 @@ class RingQuizReader:
         question = replace(question, instance_id=instance,
                            visual_instance_id=digest([
                                game_day(), self.scope, self.session.address,
-                               question_submission_image_token(frame, regions["question"], icon_roi), self.retry_token,
+                               question_submission_image_token(frame, regions["question"], icon_roi), self.retry_token, *context,
                            ]) if question.visual_token else "")
         observation = replace(observation, question=question)
         self.previous_question, self.previous_observation = question, observation
@@ -187,6 +200,9 @@ class UnifiedQuizReader:
 
     def confirm_retry(self):
         self.popup.confirm_retry()
+
+    def set_ring_progress(self, progress):
+        self.popup.set_ring_progress(progress)
 
     def read(self):
         frame, captured, fields, _ = self.dali.inspect(fast_reject=True)

@@ -165,6 +165,42 @@ class RingRetryBackendTests(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_confirmed_progress_allows_legacy_correct_question_in_a_later_ring(self):
+        from test_popup_question_icon import source as image_source
+        source, session = image_source(unified=True)
+        backend = gui_backend.DeviceBackend()
+        backend.session = session
+        with tempfile.TemporaryDirectory() as folder:
+            backend.cfg = {"runtime_dir": Path(folder), "database": Path(folder) / "quiz.sqlite3",
+                           "account_scope": "offline-account", "layout": gui_backend.ROOT / "config/dali.layout.json"}
+            store = QuizStore(backend.cfg["database"])
+            try:
+                old_question = source.read().question
+                old = store.resolve(old_question, random_percentage=100)
+                self.assertTrue(store.claim_submission(old, old_question))
+                store.feedback(old.attempt_id, "correct", "离线唯一正确对勾。", source="game_ui")
+            finally:
+                store.close()
+            actual_answer_once = gui_backend.answer_once
+            with patch.object(gui_backend, "RingRunner") as runner, \
+                    patch.object(gui_backend, "UnifiedQuizReader", return_value=source), \
+                    patch.object(gui_backend, "answer_once", side_effect=lambda *args, **kwargs: actual_answer_once(
+                        *args, **kwargs, sleep=lambda _: None)):
+                def run():
+                    runner.call_args.kwargs["on_quiz_progress"](187)
+                    answer = runner.call_args.kwargs["answer_quiz"]
+                    result = answer()
+                    self.assertTrue(result["click_sent"])
+                    self.assertEqual(result["decision"]["origin"], "bank")
+                    self.assertNotEqual(result["decision"]["attempt_id"], old.attempt_id)
+                    with self.assertRaisesRegex(QuizError, "Submission guard rejected"):
+                        answer()
+                    return {"reason": "stopped"}
+                runner.return_value.run.side_effect = run
+                backend.auto_ring(should_stop=lambda: False)
+            session.click.assert_called_once()
+            self.assertFalse(session.execute)
+
     def test_cancellation_does_not_rearm_reader(self):
         with tempfile.TemporaryDirectory() as folder:
             backend = gui_backend.DeviceBackend()

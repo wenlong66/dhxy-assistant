@@ -38,7 +38,7 @@ from gui_backend import (
 from quiz_core import QuizError
 from wuyao_tasks import WuyaoSchedule
 
-PREVIEW_INTERVAL_SECONDS = 10
+PREVIEW_INTERVAL_SECONDS = 30
 
 
 class Bridge(QObject):

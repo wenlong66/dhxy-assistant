@@ -2,7 +2,7 @@
 
 当前版本：**v0.3.0 — Windows GUI（PySide6）+ MaaFramework / Android ADB / OCR**。
 
-新增 **Windows 可操作 GUI**：`gui_app.py`，提供模拟器扫描连接、连接即显示且默认每 10 秒刷新的画面预览（操作时复用已有截图）、
+新增 **Windows 可操作 GUI**：`gui_app.py`，提供模拟器扫描连接、连接即显示且空闲时默认每 30 秒刷新的画面预览（操作时复用已有截图）、
 OCR 调试、本地题库和人工反馈，支持单次提交和连续自动答题；GUI 统一使用题库／可选 AI／随机策略，AI 默认关闭。
 **源码安装与启动：`setup_gui.bat` → `start_gui.bat`。**
 **Windows x64 免安装版：双击 `build_windows.bat` 构建，完整解压生成的 ZIP 后运行 `DHXY-Assistant.exe`，使用者无需安装 Python。**

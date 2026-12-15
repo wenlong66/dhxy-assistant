@@ -415,6 +415,74 @@ class RingQuizTests(unittest.TestCase):
         self.assertNotEqual(first.question.instance_id, current.question.instance_id)
         self.assertEqual(current.signature, shared.read().signature)
 
+    def test_confirmed_ring_context_preserves_visual_guard_and_same_ring_retry(self):
+        from test_popup_question_icon import source as image_source
+        source, _ = image_source(unified=True)
+        source.set_ring_progress(12)
+        first = source.read().question
+        self.assertTrue(first.visual_instance_id)
+        source.confirm_retry()
+        retry = source.read().question
+        source.set_ring_progress(12)
+        self.assertEqual(retry.submission_token, source.read().question.submission_token)
+        source.set_ring_progress(187)
+        current = source.read().question
+        self.assertEqual(first.key, current.key)
+        self.assertNotEqual(first.view_token, current.view_token)
+        self.assertNotEqual(first.submission_token, current.submission_token)
+        restarted, _ = image_source(unified=True)
+        restarted.set_ring_progress(187)
+        self.assertEqual(current.view_token, restarted.read().question.view_token)
+        self.assertEqual(current.submission_token, restarted.read().question.submission_token)
+        for invalid in (None, True, 0, 201, 186):
+            with self.subTest(progress=invalid), self.assertRaises(QuizError):
+                source.set_ring_progress(invalid)
+        self.assertEqual(current.submission_token, source.read().question.submission_token)
+
+    def test_forward_progress_does_not_clear_same_question_pending_feedback(self):
+        source = reader()
+        source.set_ring_progress(12)
+        store = QuizStore(":memory:")
+        self.addCleanup(store.close)
+        first = source.read().question
+        decision = store.resolve(first, random_percentage=100)
+        self.assertTrue(store.claim_submission(decision, first))
+        source.set_ring_progress(187)
+        current = source.read().question
+        second = store.resolve(current, random_percentage=100)
+        self.assertNotEqual(decision.attempt_id, second.attempt_id)
+        self.assertFalse(store.claim_submission(second, current))
+        self.assertEqual(store.db.execute("SELECT outcome FROM attempts WHERE id=?",
+                                         (decision.attempt_id,)).fetchone()[0], "pending")
+
+    def test_same_verified_question_in_later_ring_has_a_new_guarded_submission(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        folder = Path(temporary.name)
+        source = reader()
+        source.set_ring_progress(12)
+        store = QuizStore(folder / "quiz.sqlite3")
+        self.addCleanup(store.close)
+        options = {"execute": True, "layout_confirmed": True, "receipt_dir": folder,
+                   "sleep": lambda _: None, "random_percentage": 0}
+        first = answer_once(source, source.session, store, **{**options, "random_percentage": 100})
+        store.feedback(first["decision"]["attempt_id"], "correct", "离线唯一正确对勾。", source="game_ui")
+        source.set_ring_progress(187)
+        second = answer_once(source, source.session, store, **options)
+        self.assertTrue(second["click_sent"])
+        self.assertEqual(second["decision"]["origin"], "bank")
+        self.assertEqual(first["question_key"], second["question_key"])
+        self.assertNotEqual(first["decision"]["attempt_id"], second["decision"]["attempt_id"])
+        self.assertEqual(source.session.click.call_count, 2)
+        with self.assertRaisesRegex(QuizError, "Submission guard rejected"):
+            answer_once(source, source.session, store, **options)
+        restarted = reader()
+        restarted.set_ring_progress(187)
+        with self.assertRaisesRegex(QuizError, "Submission guard rejected"):
+            answer_once(restarted, restarted.session, store, **options)
+        restarted.session.click.assert_not_called()
+        self.assertEqual(source.session.click.call_count, 2)
+
     def test_answer_once_blocks_repeat_after_reader_and_store_restart(self):
         with tempfile.TemporaryDirectory() as temp:
             database = Path(temp) / "quiz.sqlite3"

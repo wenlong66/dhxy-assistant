@@ -37,6 +37,8 @@ SKILL_BOOK_NPC_OPTIONS = (545, 280, 245, 50)
 SKILL_BOOK_TITLE = (330, 55, 180, 35)
 SKILL_BOOK_INFO = (370, 105, 285, 115)
 SKILL_BOOK_NAME = (440, 105, 210, 30)
+MEDICINE_CATEGORY = (370, 105, 70, 25)
+HANDIN_AUTO_WAIT_SECONDS = 5.0
 SKILL_BOOK_AMOUNT_LABEL = (375, 310, 85, 35)
 SKILL_BOOK_AMOUNT_VALUE = (525, 312, 25, 28)
 SKILL_BOOK_SUBMIT_TEXT = (450, 345, 130, 50)
@@ -83,7 +85,8 @@ def skill_book_dialog(view):
 
 def handin_popup(view):
     return (view.text(SKILL_BOOK_TITLE) == "上交物品"
-            or (view.text(SKILL_BOOK_AMOUNT_LABEL) == "上交数量" and "【类型】" in view.text(SKILL_BOOK_INFO)))
+            or (view.text(SKILL_BOOK_AMOUNT_LABEL) == "上交数量"
+                and ("【类型】" in view.text(SKILL_BOOK_INFO) or view.text(MEDICINE_CATEGORY) == "药品")))
 
 
 def handin_visible(view):
@@ -95,19 +98,29 @@ def skill_book_popup(view):
         r"【类型】召唤兽技能书(?:【|$)", view.text(SKILL_BOOK_INFO)))
 
 
+def medicine_popup(view):
+    return handin_popup(view) and view.text(MEDICINE_CATEGORY) == "药品"
+
+
 def skill_book_item(view):
-    if view.text(SKILL_BOOK_TITLE) != "上交物品" or not skill_book_popup(view):
+    if not skill_book_popup(view):
         raise QuizError("未确认已校准的技能书上交窗口，未上交物品。")
+    return handin_item(view)
+
+
+def handin_item(view):
+    if view.text(SKILL_BOOK_TITLE) != "上交物品" or not (skill_book_popup(view) or medicine_popup(view)):
+        raise QuizError("未确认已校准的物品上交窗口，未上交物品。")
     name = view.text(SKILL_BOOK_NAME)
     if (not name or view.text(SKILL_BOOK_AMOUNT_LABEL) != "上交数量"
             or view.text(SKILL_BOOK_AMOUNT_VALUE) != "1"):
-        raise QuizError("技能书名称或上交数量1无法确认，未上交。")
+        raise QuizError("物品名称或上交数量1无法确认，未上交。")
     if view.text(SKILL_BOOK_SUBMIT_TEXT) != "上交":
-        raise QuizError("技能书「上交」按钮无法确认，未点击。")
+        raise QuizError("物品「上交」按钮无法确认，未点击。")
     coverage = color_fraction(view.frame, scaled_roi(SKILL_BOOK_SUBMIT_PATCH, view.width, view.height),
                               SKILL_BOOK_BUTTON_BGR_MIN, SKILL_BOOK_BUTTON_BGR_MAX)
     if coverage < SKILL_BOOK_BUTTON_MINIMUM_COVERAGE:
-        raise QuizError("技能书「上交」不可用，可能缺少技能书；已暂停，未购买或上交。")
+        raise QuizError("物品「上交」不可用，可能缺少物品；已暂停，未购买或上交。")
     return name
 
 
@@ -192,11 +205,12 @@ class RingRunner(DailyRunner):
     reserved_dialogues = QUIZ_FAILURE_NPCS
 
     def __init__(self, session, runtime_dir, should_stop, on_result=None, *, answer_quiz=None,
-                 on_quiz_retry=None, vision_options=None, quiz_poll_seconds=None):
+                 on_quiz_retry=None, vision_options=None, quiz_poll_seconds=None, on_quiz_progress=None):
         super().__init__(session, runtime_dir, should_stop, on_result, vision_options=vision_options)
         self.folder = runtime_dir / "ring200"
         self.answer_quiz = answer_quiz
         self.on_quiz_retry = on_quiz_retry
+        self.on_quiz_progress = on_quiz_progress
         self.quiz_poll_seconds = quiz_poll_seconds
 
     def select_daily_tracker(self, view):
@@ -385,6 +399,32 @@ class RingRunner(DailyRunner):
         return self.until(lambda v: not quiz_visible(v), "答题后弹窗仍未关闭，未重复提交。", 10,
                           poll_seconds=self.quiz_poll_seconds, dismiss_dialogue=True)
 
+    def hand_in_medicine(self, view):
+        self.check_stop()
+        self._check_tap_view(view)
+        item = handin_item(view)
+        self.emit(f"检测到药品「{item}」上交窗口，先等待5秒由游戏自动上交。")
+        self.sleep(max(0, HANDIN_AUTO_WAIT_SECONDS - (time.monotonic() - view.captured_at)))
+        self.check_stop()
+        current = self.read()
+        for needs_pause in (True, False):
+            self.check_stop()
+            self._check_tap_view(current)
+            if (current.width, current.height) != (view.width, view.height):
+                raise QuizError("画面分辨率已变化，未发送200环输入。")
+            if not handin_visible(current) and ring_started(current):
+                return current
+            if not medicine_popup(current) or handin_item(current) != item:
+                raise QuizError("待上交药品或窗口在等待期间变化，未上交。")
+            if needs_pause:
+                current = self.refresh_ring_target(current)
+        self.emit(f"药品上交窗口5秒后仍未退出，确认「{item}」数量1，上交一次。")
+        self.tap(current, SKILL_BOOK_SUBMIT_BUTTON, urgent=True)
+        self.sleep(SUBPAGE_WAIT_SECONDS)
+        return self.until(
+            lambda v: not handin_visible(v) and ring_started(v),
+            "药品上交后未确认返回任务画面，已暂停，未重复上交。", 10)
+
     def hand_in_skill_book(self, view):
         self.check_stop()
         self._check_tap_view(view)
@@ -414,6 +454,8 @@ class RingRunner(DailyRunner):
                           "技能书上交后未确认返回任务画面，已暂停，未重复上交。", 10)
 
     def handle_auto_step(self, view):
+        if medicine_popup(view):
+            return self.hand_in_medicine(view)
         if handin_visible(view):
             return self.hand_in_skill_book(view)
         if monster_dialog(view):
@@ -464,6 +506,8 @@ class RingRunner(DailyRunner):
                         if progress is not None:
                             entry_pending = False
                         progress = current
+                        if self.on_quiz_progress is not None:
+                            self.on_quiz_progress(progress)
                         deadline = time.monotonic() + STALL_SECONDS
                         self.emit(f"200环当前进度 {progress}/200；战斗和寻路不操作。")
                     if progress == 200:
@@ -477,7 +521,8 @@ class RingRunner(DailyRunner):
                     previous = retry_tracker[0] if retry_tracker else None
                     deadline = time.monotonic() + STALL_SECONDS
                     continue
-                if skill_book_popup(view) or skill_book_dialog(view) is not None or monster_dialog(view) or puzzle_visible(view):
+                if (skill_book_popup(view) or medicine_popup(view) or skill_book_dialog(view) is not None
+                        or monster_dialog(view) or puzzle_visible(view)):
                     retry_probe_until = 0.0
                     view = self.handle_auto_step(view)
                     entry_pending = False

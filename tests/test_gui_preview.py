@@ -48,9 +48,9 @@ class GuiPreviewTests(unittest.TestCase):
         return [call.args[1] for call in self.messages.emit.call_args_list
                 if call.args[0] == "preview"]
 
-    def test_connect_immediately_then_refresh_every_ten_seconds(self):
-        self.run_worker((100, "connect"), (100.2, None), (109.9, None),
-                        (110, None), (119.9, None), (120, None), (120, "exit"))
+    def test_connect_immediately_then_refresh_every_thirty_seconds(self):
+        self.run_worker((100, "connect"), (100.2, None), (110, None), (129.9, None),
+                        (130, None), (159.9, None), (160, None), (160, "exit"))
         self.assertEqual(self.session.capture.call_count, 3)
         self.assertEqual(len(self.previews()), 3)
         self.backend.capture.assert_not_called()
@@ -72,8 +72,8 @@ class GuiPreviewTests(unittest.TestCase):
                     self.assertEqual(len(self.previews()), 3)
                     return {}
                 setattr(self.backend, command, operation)
-                self.run_worker((100, "connect"), (109, command), (110, None),
-                                (118.9, None), (119, None), (119, "exit"))
+                self.run_worker((100, "connect"), (109, command), (130, None),
+                                (138.9, None), (139, None), (139, "exit"))
                 self.assertEqual(self.session.capture.call_count, 4)
                 self.assertEqual(len(self.previews()), 4)
                 self.backend.capture.assert_not_called()
@@ -86,7 +86,7 @@ class GuiPreviewTests(unittest.TestCase):
             self.session.capture()
             return {}
         self.backend.answer = answer
-        self.run_worker((100, "connect"), (105, "answer"), (120, None), (120, "exit"))
+        self.run_worker((100, "connect"), (105, "answer"), (140, None), (140, "exit"))
         self.assertEqual(self.session.capture.call_count, 2)
         self.assertEqual(len(self.previews()), 1)
 
@@ -99,8 +99,8 @@ class GuiPreviewTests(unittest.TestCase):
             self.assertEqual(len(self.previews()), 1)
             return {"reason": "stopped"}
         self.backend.auto_answer = auto_answer
-        self.run_worker((100, "connect"), (105, "auto_answer"), (109.9, None),
-                        (110, None), (110, "exit"))
+        self.run_worker((100, "connect"), (105, "auto_answer"), (129.9, None),
+                        (130, None), (130, "exit"))
         self.assertEqual(self.session.capture.call_count, 3)
         self.assertEqual(len(self.previews()), 2)
         self.assertTrue(self.worker.preview_enabled)
@@ -110,7 +110,7 @@ class GuiPreviewTests(unittest.TestCase):
         import gui_app
         self.backend.answer = lambda **kwargs: self.session.capture()
         with patch.object(gui_app, "preview_png", side_effect=[b"png", ValueError("bad preview")]):
-            self.run_worker((100, "connect"), (105, "answer"), (120, None), (120, "exit"))
+            self.run_worker((100, "connect"), (105, "answer"), (140, None), (140, "exit"))
         self.assertFalse(self.worker.preview_enabled)
         self.assertEqual(self.session.capture.call_count, 2)
         self.messages.emit.assert_any_call("preview_error", "bad preview")
