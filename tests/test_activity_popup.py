@@ -91,6 +91,29 @@ class ActivityPopupTests(unittest.TestCase):
         self.assertGreater(len(set(delays)), 1)
         self.assertGreater(len(set(points)), 1)
 
+    def test_close_waits_one_second_before_checking_and_can_stop_without_another_frame(self):
+        for stop in (False, True):
+            with self.subTest(stop=stop):
+                self.session.click.reset_mock()
+                self.runner.should_stop = lambda: stop and self.session.click.called
+                clicked_at = []
+                captured_at = []
+                self.session.click.side_effect = lambda *p: clicked_at.append(self.clock.now)
+
+                def read():
+                    captured_at.append(self.clock.now)
+                    return view(visible=not self.session.click.called)
+
+                with patch.object(self.runner, "read", side_effect=read):
+                    if stop:
+                        with self.assertRaises(DailyStopped):
+                            dismiss_before_task(self.runner, view())
+                        self.assertEqual(len(captured_at), 1)
+                    else:
+                        self.assertFalse(popup_visible(dismiss_before_task(self.runner, view())))
+                        self.assertAlmostEqual(captured_at[-1] - clicked_at[-1], 1, delta=.002)
+                self.session.click.assert_called_once()
+
     def test_stop_stale_or_changed_popup_never_clicks_old_x(self):
         for fault in ("stop", "stale", "fresh_stale", "gone", "missing_x", "wrong_footer", "size"):
             with self.subTest(fault=fault):

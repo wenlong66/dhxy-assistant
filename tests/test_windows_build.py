@@ -68,6 +68,11 @@ class WindowsBuildTests(unittest.TestCase):
         self.assertTrue(paths <= set(build_windows.RELEASE_FILES))
         self.assertTrue(all((build_windows.ROOT / path).is_file() for path in paths))
 
+    def test_peak_report_buttons_are_in_portable_allowlist(self):
+        paths = {f"assets/peak_report/{name}.png" for name in ("close", "turn", "gift", "stamp")}
+        self.assertTrue(paths <= set(build_windows.RELEASE_FILES))
+        self.assertTrue(all((build_windows.ROOT / path).is_file() for path in paths))
+
     def test_arena_talisman_calibration_is_in_portable_allowlist(self):
         paths = {f"assets/arena_talisman/{name}.png" for name in ("purse", "arena_mark", "close")}
         self.assertTrue(paths <= set(build_windows.RELEASE_FILES))

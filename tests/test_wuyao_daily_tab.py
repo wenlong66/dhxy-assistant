@@ -105,6 +105,28 @@ class WuyaoDailyTabTests(unittest.TestCase):
         self.assertGreater(len(set(points)), 1)
         self.assertTrue(all(710 < x < 730 and 85 < y < 99 for x, y in points))
 
+    def test_first_tab_check_is_delayed_and_stop_during_settle_does_not_read_again(self):
+        for stopped in (False, True):
+            with self.subTest(stopped=stopped):
+                self.clock.now = 0
+                captures = []
+                runner = WuyaoRunner(Mock(), self.runner.folder.parent,
+                                     lambda: stopped and self.clock.now >= .8)
+                def read():
+                    captures.append(self.clock.now)
+                    return world(selected=len(captures) > 1)
+                with patch.object(runner, "read", side_effect=read), \
+                        patch("wuyao_tasks.random.uniform", return_value=.6):
+                    if stopped:
+                        with self.assertRaises(DailyStopped):
+                            runner.select_daily_tracker(world(selected=False))
+                    else:
+                        runner.select_daily_tracker(world(selected=False))
+                expected = (.6,) if stopped else (.6, 1.6)
+                for actual, timestamp in zip(captures, expected, strict=True):
+                    self.assertAlmostEqual(actual, timestamp, delta=.002)
+                runner.session.click.assert_called_once()
+
     def test_switch_cancels_if_daily_becomes_selected_during_pause(self):
         fresh = world()
         with patch.object(self.runner, "read", return_value=fresh):

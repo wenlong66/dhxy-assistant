@@ -11,6 +11,7 @@ import os
 import queue
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
@@ -32,7 +33,7 @@ from device_worker import ProcessDeviceWorker, WorkerControls
 from gui_backend import (
     AUTO_ANSWER_INPUT_PAUSE_SECONDS, AUTO_ANSWER_POLL_SECONDS, QUIZ_PAUSE_MAX_SECONDS,
     QUIZ_POLL_MIN_SECONDS, QUIZ_POLL_MAX_SECONDS, LOCAL_AI_CONFIG, LOCAL_CONFIG, ROOT,
-    ai_settings, local_settings, preview_png, save_local_settings, validate_quiz_pacing,
+    DeviceBackend, ai_settings, local_settings, preview_png, save_local_settings, validate_quiz_pacing,
 )
 from quiz_core import QuizError
 from wuyao_tasks import WuyaoSchedule
@@ -42,6 +43,7 @@ PREVIEW_INTERVAL_SECONDS = 10
 
 class Bridge(QObject):
     message = Signal(str, object)
+    bank_ready = Signal(object)
 
 
 class DeviceWorker(WorkerControls):
@@ -140,8 +142,6 @@ class DeviceWorker(WorkerControls):
                                 publish_frame(frame)
                         operation = getattr(backend, command)
                         result = operation(should_stop=self.cancelled.is_set, on_result=daily_progress, **args)
-                    elif command == "bank":
-                        result = backend.bank(args.get("keyword", ""))
                     elif command == "feedback":
                         result = backend.feedback(**args)
                     else:
@@ -278,26 +278,33 @@ class MainWindow(QMainWindow):
 
         tasks = QGroupBox("任务选择")
         task_l = QVBoxLayout(tasks)
-        self.dali_check = QCheckBox("大理寺答题（日常／单题／自动）")
+        self.dali_check = QCheckBox("大理寺答题")
         self.dali_check.setChecked(True)
-        self.dali_check.setToolTip("日常有扫帚时直接完成，无扫帚时按统一概率查库、可选AI或随机答题；也可单独启动答题。")
-        task_l.addWidget(self.dali_check)
+        self.dali_check.setToolTip("日常有扫帚时直接完成，无扫帚时按统一概率查库、可选AI或随机答题；也可在右侧单独启动单题或自动答题。")
         self.daily_checks = {"大理寺答题": self.dali_check}
         for name, label in (("每日福利", "每日福利（5项）"),
                             ("师门任务", "师门任务"), ("帮派任务", "帮派任务"),
                             ("宝图任务", "宝图任务"), ("五环任务", "五环任务"),
                             ("卓越竞技场", "卓越竞技场（仅金扫帚）"),
-                            ("召唤兽比斗：单人", "召唤兽比斗：单人（每日3场）")):
+                            ("召唤兽比斗：单人", "召唤兽比斗：单人（每日3场）"),
+                            ("巅峰日报", "巅峰日报（节日限时）"), ("活跃度奖励", "活跃度奖励")):
             check = QCheckBox(label)
-            check.setChecked(name != "每日福利")
+            check.setChecked(name not in ("巅峰日报", "活跃度奖励"))
             if name == "每日福利":
-                check.setToolTip("只执行当前展开页可见的街坊捐献、每日抽卡、坐骑福利、家园灵修、养育奖励，忽略暴击养成；不滑动查找，执行后继续下一项，本轮不重复执行或回查完成状态；可见任务无待执行项即结束，不要求五项全部打勾。捐献消耗道具；抽卡等8秒随机选一张；坐骑只免费洗炼一次，不付费、不替换天资；灵修选第二只玄武按原次数开始，等5秒关闭，不点停止，会消耗当前显示的训练资源；养育只领左侧亲子礼包，显示已领取后关闭，不培养、不领每周奖励。默认不勾选。")
+                check.setToolTip("只执行当前展开页可见的街坊捐献、每日抽卡、坐骑福利、家园灵修、养育奖励，忽略暴击养成；不滑动查找，执行后继续下一项，本轮不重复执行或回查完成状态；可见任务无待执行项即结束，不要求五项全部打勾。捐献消耗道具；抽卡等8秒随机选一张；坐骑只免费洗炼一次，不付费、不替换天资；灵修选第二只玄武按原次数开始，等5秒关闭，不点停止，会消耗当前显示的训练资源；养育只领左侧亲子礼包，显示已领取后关闭，不培养、不领每周奖励。默认勾选，可手动取消。")
             elif name == "宝图任务":
                 check.setToolTip("优先使用已有扫帚；领取时优先文牒通关，否则普通领取后默认每约 5 秒检查完成提示。")
             elif name == "召唤兽比斗：单人":
                 check.setToolTip("普通日常页前往小朱雀，只补足每日3场；匹配每5秒检查，进入战斗点击自动战斗，每30秒检查结算，最后关闭匹配界面。")
+            elif name == "巅峰日报":
+                check.setToolTip("核对巅峰日报自己的奖标，依次翻页领免费礼盒。不参与观战、竞猜、购买或助威。")
+            elif name == "活跃度奖励":
+                check.setToolTip("只领日常活动页已达标且高亮的奖励，逐档确认对勾，不做任务凑分。混选时在其他日常结束后领取。")
             self.daily_checks[name] = check
-            task_l.addWidget(check)
+        task_grid = QGridLayout()
+        for index, check in enumerate(self.daily_checks.values()):
+            task_grid.addWidget(check, index // 2, index % 2)
+        task_l.addLayout(task_grid, 1)
         task_note = QLabel("扫帚优先竞技场、宝图、大理寺；答题统一按右侧正常答题概率执行。其余按列表顺序，五环先核对50活跃度；不足先做下一项，完成后再判断；不处理野外封妖。")
         task_note.setWordWrap(True)
         task_l.addWidget(task_note)
@@ -343,26 +350,25 @@ class MainWindow(QMainWindow):
         self.layout_confirmed = QCheckBox("已核对本设备 OCR、选项位置与区域框图")
         self.layout_confirmed.setToolTip("单题手动提交先确认布局；自动答题自行识别并校验按钮。")
         options_l.addWidget(self.random_answer)
-        ratio_row = QHBoxLayout()
-        ratio_row.addWidget(QLabel("正常答题概率："))
+        ai_form = QFormLayout()
         self.random_percentage = QSpinBox()
         self.random_percentage.setRange(0, 100)
         self.random_percentage.setValue(100)
         self.random_percentage.setSuffix("%")
         self.random_percentage.setToolTip("60表示60%概率先查题库，未命中且启用AI时问AI，否则随机；另外40%直接随机，不保证60%答对。")
         self.random_answer.toggled.connect(self.random_percentage.setDisabled)
-        ratio_row.addWidget(self.random_percentage)
+        ai_form.addRow("正常答题概率：", self.random_percentage)
+        ai_row = QHBoxLayout()
         self.ai_enabled = QCheckBox("启用 AI（题库未命中时）")
-        ratio_row.addWidget(self.ai_enabled)
+        ai_row.addWidget(self.ai_enabled)
         self.ai_config_btn = make_button("配置 AI", self.open_ai_config)
         self.ai_config_btn.setToolTip("打开本地 config/ai.local.json，填写 base_url、model 和 api_key；地址为 Responses API 基础地址，保存后下次启动答题生效。")
-        ratio_row.addWidget(self.ai_config_btn)
-        options_l.addLayout(ratio_row)
-        ai_form = QFormLayout()
+        ai_row.addWidget(self.ai_config_btn)
+        ai_form.addRow(ai_row)
         self.max_calls = QSpinBox()
         self.max_calls.setRange(1, 1000)
         self.max_calls.setValue(30)
-        ai_form.addRow("每日 AI 次数上限：", self.max_calls)
+        ai_form.addRow("AI 每日上限：", self.max_calls)
         self.quiz_pause_min, self.quiz_pause_max, self.quiz_poll_interval = (QDoubleSpinBox() for _ in range(3))
         for spin, minimum, maximum, default in (
             (self.quiz_pause_min, 0., QUIZ_PAUSE_MAX_SECONDS, AUTO_ANSWER_INPUT_PAUSE_SECONDS[0]),
@@ -375,10 +381,9 @@ class MainWindow(QMainWindow):
             spin.setSuffix(" 秒")
             spin.setValue(default)
         pause_row = QHBoxLayout()
-        pause_row.addWidget(QLabel("最小"))
-        pause_row.addWidget(self.quiz_pause_min)
-        pause_row.addWidget(QLabel("最大"))
-        pause_row.addWidget(self.quiz_pause_max)
+        pause_row.addWidget(self.quiz_pause_min, 1)
+        pause_row.addWidget(QLabel("至"))
+        pause_row.addWidget(self.quiz_pause_max, 1)
         ai_form.addRow("提交前等待：", pause_row)
         ai_form.addRow("新题检查间隔：", self.quiz_poll_interval)
         self.quiz_pause_min.setAccessibleName("提交前最小等待秒数")
@@ -416,7 +421,7 @@ class MainWindow(QMainWindow):
         result_row.addWidget(self.answer_summary, stretch=1)
         result_row.addWidget(self.result_details_btn)
         options_l.addLayout(result_row)
-        settings_row.addWidget(options, 2)
+        settings_row.addWidget(options, 1)
         left.addStretch()
 
         self.answer_dialog = QDialog(self)
@@ -499,7 +504,11 @@ class MainWindow(QMainWindow):
         fl.addRow("反馈依据", self.evidence_edit)
         fl.addRow("", make_button("保存反馈并更新题库", self.save_feedback))
         layout.addWidget(fb)
-        self.tabs.addTab(page, "本地题库")
+        self._bank_reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="quiz-bank")
+        self._bank_query = None
+        self.bridge.bank_ready.connect(self._show_bank)
+        bank_index = self.tabs.addTab(page, "本地题库")
+        self.tabs.currentChanged.connect(lambda index: self.refresh_bank() if index == bank_index else None)
 
     def _make_settings_tab(self):
         page = QWidget()
@@ -693,7 +702,31 @@ class MainWindow(QMainWindow):
             self.run_command("auto_answer", **params)
 
     def refresh_bank(self):
-        self.run_command("bank", keyword=self.bank_search.text())
+        if self._closing:
+            return
+        if self._bank_query is not None:
+            self._bank_query.cancel()
+        self._bank_query = self._bank_reader.submit(DeviceBackend().bank, self.bank_search.text())
+        self._bank_query.add_done_callback(self.bridge.bank_ready.emit)
+
+    def _show_bank(self, query):
+        # A running read cannot be cancelled; only the latest search may update the table.
+        if self._closing or query is not self._bank_query or query.cancelled():
+            return
+        self._bank_query = None
+        try:
+            result = query.result()
+        except Exception as exc:
+            self.bank_table.setRowCount(0)
+            self.log(f"题库读取失败：{exc}")
+            return
+        self.bank_table.setRowCount(len(result))
+        for i, row in enumerate(result):
+            for col, field in enumerate(("status", "stem", "answer_text", "model", "updated_at")):
+                cell = QTableWidgetItem(str(row.get(field) or ""))
+                cell.setToolTip(str(row.get("reason") or ""))
+                self.bank_table.setItem(i, col, cell)
+        self.log(f"题库载入 {len(result)} 条记录（仅当前账号 scope）。")
 
     def start_daily(self):
         selected = [name for name, check in self.daily_checks.items() if check.isChecked()]
@@ -701,7 +734,7 @@ class MainWindow(QMainWindow):
             self.log("请先勾选要执行的日常任务。")
             return
         try:
-            options = {**self.quiz_options(), **self.quiz_pacing_options()}
+            options = {} if set(selected) <= {"巅峰日报", "活跃度奖励"} else {**self.quiz_options(), **self.quiz_pacing_options()}
         except QuizError as exc:
             self.log(str(exc))
             return
@@ -946,14 +979,6 @@ class MainWindow(QMainWindow):
             self.wuyao_check_key = None
             self._show_result(result["message"], result)
             self.log(result["message"])
-        elif command == "bank":
-            self.bank_table.setRowCount(len(result))
-            for i, row in enumerate(result):
-                for col, field in enumerate(("status", "stem", "answer_text", "model", "updated_at")):
-                    cell = QTableWidgetItem(str(row.get(field) or ""))
-                    cell.setToolTip(str(row.get("reason") or ""))
-                    self.bank_table.setItem(i, col, cell)
-            self.log(f"题库载入 {len(result)} 条记录（仅当前账号 scope）。")
         elif command == "feedback":
             self.log(f"人工反馈已记录：{result['outcome']}；可刷新题库。")
         self._refresh_controls()
@@ -1010,6 +1035,7 @@ class MainWindow(QMainWindow):
             self.stopping = True
             self.was_stopped = True
             self.worker.shutdown()
+            self._bank_reader.shutdown(wait=False, cancel_futures=True)
             self._refresh_controls()
             self.log("正在停止并关闭；设备驱动超过5秒未响应将终止设备进程。")
         if self.worker.thread.is_alive():

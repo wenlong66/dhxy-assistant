@@ -19,7 +19,8 @@ from typing import Any, Callable
 
 from maa_adapter import ROOT, MaaSession, load_config, save_image
 from quiz_core import OpenAIProvider, QuizError, QuizStore, normalize_api_base_url
-from quiz_vision import INPUT_PAUSE_SECONDS, DeviceLock, Layout, ReadError, answer_once, read_for_answer, write_json
+from quiz_vision import (INPUT_PAUSE_SECONDS, DeviceLock, DialogueBlocked, Layout, ReadError, answer_once,
+                         read_for_answer, write_json)
 from exam_quiz import ExamQuizReader
 from exam_tasks import ExamRunner
 from daily_tasks import DEFAULT_TASK_INTERVAL_MAX_SECONDS, DailyRunner, DailyStopped
@@ -303,15 +304,27 @@ class DeviceBackend:
                 raise QuizError("等待新题或有效题目超时，自动答题已暂停。" + last_error)
             try:
                 observation = read_for_answer(reader)
+            except DialogueBlocked:
+                session.execute = True
+                try:
+                    runner.dismiss_dialogue(runner.read())
+                except DailyStopped:
+                    break
+                finally:
+                    session.execute = False
+                continue
             except QuizError as exc:
                 last_error = str(exc)
                 _wait_quiz_poll(poll_seconds, should_stop)
                 continue
             match = re.match(r"^第\s*(\d+)\s*/\s*(\d+)\s*题", observation.question.stem)
             if match is None:
-                result = self.answer(should_stop=should_stop, reader=reader,
-                                     expected_view_token=observation.question.view_token,
-                                     initial_observation=observation, **options)
+                try:
+                    result = self.answer(should_stop=should_stop, reader=reader,
+                                         expected_view_token=observation.question.view_token,
+                                         initial_observation=observation, **options)
+                except DialogueBlocked:
+                    continue
                 if not result.get("click_sent"):
                     raise QuizError("当前题没有可提交答案，答题已暂停。")
                 if on_result is not None:
@@ -355,7 +368,7 @@ class DeviceBackend:
     def inspect_daily(self) -> dict:
         session, cfg = self._need_session()
         runner = DailyRunner(session, cfg["runtime_dir"], lambda: False)
-        view = runner.read()
+        view = runner.capture_view()
         result = {"valid": False, "png": preview_png(view.frame), "diagnostics": str(runner.folder)}
         try:
             if view.activity_panel and not view.sweep_panel:

@@ -271,10 +271,57 @@ class WuyaoTests(unittest.TestCase):
                 self.assertEqual(session.count, 0)
                 for stage in ("lobby", "combat", "auto", "skill", "result"):
                     self.assertEqual(sum(c[0] == stage for c in session.clicks), 3)
-                for stage, interval in (("matching", 10), ("skill_missing", 30)):
+                for stage, interval in (("matching", 5), ("skill_missing", 30)):
                     captures = [t for scene, t in session.captures if scene == stage]
                     diffs = [b - a for a, b in zip(captures, captures[1:])]
                     self.assertTrue(any(abs(d - interval) < .01 for d in diffs), (stage, diffs))
+
+    def test_transition_checks_wait_without_changing_matching_or_battle_polls(self):
+        session = Session(self.clock, count=1, result=False)
+        runner = self.make_runner(session)
+        self.assertEqual(runner.run()["completed"], 1)
+        for scene, clicked, *_ in session.clicks:
+            captured = next(t for _, t in session.captures if t > clicked)
+            self.assertAlmostEqual(captured - clicked, 1, delta=.01, msg=scene)
+        first_combat = next(i for i, (scene, _) in enumerate(session.captures) if scene == "combat")
+        self.assertAlmostEqual(session.captures[first_combat][1] - session.captures[first_combat - 1][1], 5, delta=.01)
+        for scene, interval in (("matching", 5), ("skill_missing", 30)):
+            captures = [t for current, t in session.captures if current == scene]
+            self.assertTrue(any(abs(b - a - interval) < .01 for a, b in zip(captures, captures[1:])))
+
+    def test_stop_in_transition_wait_prevents_followup_capture_or_input(self):
+        for seconds, scene in ((1, "npc"), (1, "matching"), (5, "combat")):
+            with self.subTest(seconds=seconds):
+                session = Session(self.clock, count=1, result=False)
+                runner = self.make_runner(session)
+                sleep = runner.sleep
+                stopped_after = []
+                def pause(delay):
+                    if delay == seconds and session.scene == scene:
+                        stopped_after.append((len(session.captures), len(session.clicks)))
+                        deadline = self.clock.now + .2
+                        runner.should_stop = lambda: self.clock.now >= deadline
+                    sleep(delay)
+                with patch.object(runner, "sleep", side_effect=pause):
+                    self.assertEqual(runner.run()["reason"], "stopped")
+                self.assertEqual(stopped_after, [(len(session.captures), len(session.clicks))])
+                self.assertFalse(any(c[0] == "combat" for c in session.clicks))
+
+    def test_result_close_waits_one_second_before_first_return_check(self):
+        reward, active = view("unknown"), view("auto")
+        checks = []
+        def until(*args):
+            checks.append(self.clock.now)
+            return active if len(checks) == 1 else view("lobby", count=0)
+        with patch.object(self.runner, "tap_target"), \
+                patch.object(self.runner, "wait", side_effect=(view("combat"), reward)), \
+                patch.object(self.runner, "wait_battle_controls", return_value=active), \
+                patch.object(self.runner, "try_skill"), \
+                patch.object(self.runner, "until", side_effect=until), \
+                patch("wuyao_tasks.result_visible", side_effect=lambda v: v is reward):
+            self.runner.play_round(view("lobby", count=1), 1)
+        for actual, expected in zip(checks, (1, 2), strict=True):
+            self.assertAlmostEqual(actual, expected, delta=.002)
 
     def test_background_tracker_on_npc_battle_or_result_never_authorizes_entry(self):
         for scene in ("npc", "combat", "auto", "result", "lobby", "matching"):

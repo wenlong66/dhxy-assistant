@@ -472,11 +472,18 @@ class DailyRunnerTests(unittest.TestCase):
         delays = iter((10, 120))
         def random_delay(low, high):
             return next(delays) if (low, high) == (10, 120) else 0.4
+        intervals = []
+        original_sleep = self.runner.sleep
+        def sleep(seconds):
+            nonlocal intervals
+            if self.session.scene == "list" and seconds >= 10:
+                intervals = [*intervals, seconds]
+            original_sleep(seconds)
         with patch("daily_tasks.random.uniform", side_effect=random_delay) as uniform, \
-                patch.object(self.runner, "sleep", wraps=self.runner.sleep) as sleep:
+                patch.object(self.runner, "sleep", side_effect=sleep):
             result = self.runner.run(LEGACY_TASKS)
         self.assertEqual(result["reason"], "completed")
-        self.assertEqual([call.args[0] for call in sleep.call_args_list if call.args[0] >= 8], [10, 120])
+        self.assertEqual(intervals, [10, 120])
         self.assertEqual(sum(call.args == (10, 120) for call in uniform.call_args_list), 2)
         self.assertFalse(any(call.args == (8, 15) for call in uniform.call_args_list))
 
@@ -511,7 +518,7 @@ class DailyRunnerTests(unittest.TestCase):
         original_sleep = self.runner.sleep
         def sleep(seconds):
             nonlocal stopped
-            if seconds >= 10:
+            if self.session.scene == "list" and seconds >= 10:
                 stopped = [self.clock.now + 1]
             original_sleep(seconds)
         with patch.object(self.runner, "sleep", side_effect=sleep), \
@@ -615,14 +622,16 @@ class DailyRunnerTests(unittest.TestCase):
                 self.runner.tap(current, (713, 405, 40, 30))
         self.assertEqual(self.session.clicks, [])
 
-    def test_dig_popup_cancel_has_no_added_pause(self):
+    def test_dig_popup_cancel_is_immediate_then_waits_before_checking_exit(self):
         popup = view("dig_popup")
+        clicked_at = []
         with patch.object(self.runner, "read", side_effect=[popup, view("initial")]), \
-                patch.object(self.session, "click") as click:
+                patch.object(self.session, "click", side_effect=lambda *p: clicked_at.append(self.clock.now)) as click:
             self.assertTrue(self.runner.open_list().sweep_panel)
         assert_clicks_in_boxes(self, [call.args for call in click.call_args_list],
                                popup.find("取消", (250, 280, 160, 50)))
-        self.assertEqual(self.clock.now, 0)
+        self.assertEqual(clicked_at, [0])
+        self.assertEqual(self.clock.now, 1)
 
     def test_weekly_activity_goes_directly_to_broom(self):
         self.assertTrue(view("weekly_activity").activity_panel)
@@ -761,7 +770,8 @@ class DailyRunnerTests(unittest.TestCase):
                 patch.object(self.runner, "tap") as tap:
             result = self.runner.run(["宝图任务"])
         self.assertEqual(result["reason"], "completed")
-        self.assertEqual(checks, [0, 300, 300])
+        for actual, expected in zip(checks, (0, 302, 302), strict=True):
+            self.assertAlmostEqual(actual, expected, delta=.002)
         self.assertEqual(tap.call_count, 2)
         self.assertEqual(tap.call_args.args[1], dialog.find("宝图任务", (530, 160, 280, 300)))
 
@@ -775,7 +785,7 @@ class DailyRunnerTests(unittest.TestCase):
                 patch.object(self.runner, "tap") as tap:
             result = self.runner.run(["宝图任务"])
         self.assertEqual(result["reason"], "completed")
-        self.assertLess(self.clock.now, 1)
+        self.assertAlmostEqual(self.clock.now, 2, delta=.002)
         self.assertEqual(tap.call_count, 2)
         self.assertEqual(tap.call_args.args[1], dialog.find("宝图任务（文牒通关）", (530, 160, 280, 300)))
 
@@ -796,7 +806,7 @@ class DailyRunnerTests(unittest.TestCase):
                 patch.object(self.runner, "tap") as tap:
             result = self.runner.run(["宝图任务"])
         self.assertEqual(result["reason"], "completed")
-        self.assertEqual(self.clock.now, 5)
+        self.assertAlmostEqual(self.clock.now, 10, delta=.002)
         tap.assert_not_called()
 
     def test_daily_dali_uses_broom_without_starting_random_quiz(self):
@@ -841,7 +851,7 @@ class DailyRunnerTests(unittest.TestCase):
         assert_clicks_in_boxes(self, [click.call_args.args], dialog.find("我要参加有奖问答", (530, 160, 280, 300)))
         quiz.assert_called_once()
         self.assertTrue(any("已提交 10/10 题" in p["message"] for p in progress))
-        self.assertLess(self.clock.now, 2)
+        self.assertAlmostEqual(self.clock.now, 2 * .3 + 3 * 1, delta=.002)
 
     def test_daily_dali_resumes_unfinished_quiz(self):
         initial, dialog = dali_view(), view("dali_resume_dialog")
@@ -941,12 +951,12 @@ class DailyRunnerTests(unittest.TestCase):
 
     def test_wait_timeout_never_picks_next_task_or_repeats_pickup(self):
         self.session.list_name = "after_arena"
-        # Keep the list incomplete after pickup despite the estimate and grace period.
+        # Keep the guild list incomplete through its eight-minute deadline.
         def stuck_list():
             self.session.scene = "list"
             return self.session.current_view()
         self.runner.open_list = stuck_list
-        with self.assertRaisesRegex(QuizError, "额外 5 分钟"):
+        with self.assertRaisesRegex(QuizError, "8 分钟"):
             self.runner.run(["帮派任务", "五环任务"])
         self.assertEqual(sum(scene == "dialog" for scene, _, _ in self.session.clicks), 1)
         self.assertEqual(self.session.active, "guild")

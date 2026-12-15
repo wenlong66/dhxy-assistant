@@ -3,6 +3,7 @@ import importlib.util
 import os
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -432,6 +433,63 @@ class GuiConnectionControlTests(unittest.TestCase):
             clock.now.return_value = datetime(2026, 12, 2, 18, 10)
             window.check_wuyao_time()
             self.worker.submit.assert_not_called()
+
+    def wait_for_bank(self, condition):
+        deadline = time.monotonic() + 2
+        while not condition() and time.monotonic() < deadline:
+            self.app.processEvents()
+            time.sleep(0.005)
+        self.assertTrue(condition(), self.window.logs.toPlainText())
+
+    def test_bank_tab_refresh_and_search_during_task_read_only_committed_answers(self):
+        import json
+        from PySide6.QtWidgets import QPushButton
+        from quiz_core import Question, QuizStore
+        window = self.window
+        window.connected = True
+        window.run_command("auto_answer")
+        self.worker.busy = True
+        config = self.ui_path.with_name("local.json")
+        db = self.ui_path.with_name("quiz.sqlite3")
+        config.write_text(json.dumps({"database": str(db), "account_scope": "test"}), encoding="utf-8")
+        store = QuizStore(db)
+        self.addCleanup(store.close)
+        for scope in ("test", "other"):
+            question = Question("测试题目", (("A", "甲"), ("B", "乙")), "instance", scope=scope)
+            store.learn_revealed_answer(question, "甲", "offline")
+        table = window.bank_table
+        with patch("gui_backend.LOCAL_CONFIG", config):
+            with store.transaction() as tx:
+                tx.execute("UPDATE answers SET answer_text='乙' WHERE scope='test'")
+                window.tabs.setCurrentWidget(table.parentWidget())
+                self.wait_for_bank(lambda: table.rowCount() == 1)
+                self.assertEqual(table.item(0, 2).text(), "甲")
+            refresh = next(b for b in window.tabs.currentWidget().findChildren(QPushButton) if b.text() == "刷新题库")
+            refresh.click()
+            self.wait_for_bank(lambda: table.item(0, 2).text() == "乙")
+            window.bank_search.setText("甲")
+            window.bank_search.returnPressed.emit()
+            self.wait_for_bank(lambda: table.rowCount() == 0)
+            window.bank_search.clear()
+            window.tabs.setCurrentIndex(0)
+            window.tabs.setCurrentWidget(table.parentWidget())
+            self.wait_for_bank(lambda: table.rowCount() == 1)
+        self.worker.submit.assert_called_once_with("auto_answer")
+        self.assertTrue(window.current_busy)
+        self.assertEqual(window.current_command, "auto_answer")
+        window.stop_btn.click()
+        self.worker.stop.assert_called_once_with()
+
+    def test_bank_error_does_not_end_active_task(self):
+        window = self.window
+        window.run_command("auto_daily")
+        with patch("gui_backend.DeviceBackend.bank", side_effect=OSError("offline error")):
+            window.refresh_bank()
+            self.wait_for_bank(lambda: "offline error" in window.logs.toPlainText())
+        self.assertTrue(window.current_busy)
+        self.assertEqual(window.current_command, "auto_daily")
+        self.assertTrue(window.stop_btn.isEnabled())
+        self.worker.submit.assert_called_once_with("auto_daily")
 
     def test_task_stop_is_separate_from_disconnect(self):
         window = self.window

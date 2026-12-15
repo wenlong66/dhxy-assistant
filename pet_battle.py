@@ -7,7 +7,8 @@ from functools import lru_cache
 import numpy as np
 from PIL import Image
 
-from daily_tasks import Card, DailyTimeout, TABLE, compact
+from daily_tasks import (BATTLE_ENTRY_WAIT_SECONDS, MAIN_PAGE_WAIT_SECONDS, SUBPAGE_WAIT_SECONDS,
+                         Card, DailyTimeout, TABLE, compact)
 from local_vision import scaled_roi, template_matches
 from maa_adapter import ROOT
 from quiz_core import QuizError
@@ -182,7 +183,7 @@ class PetBattle:
                             round(600 * current.width / 834), round(end * current.height / 470), SWIPE_MS)
         finally:
             r.reader.invalidate()
-        r.sleep(.5)
+        r.sleep(SUBPAGE_WAIT_SECONDS)
         return r.read()
 
     def inspect(self):
@@ -190,9 +191,11 @@ class PetBattle:
         view = r.dismiss_task_window(r.read())
         if view.sweep_panel:
             self.tap(view, broom_return)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             view = r.until(lambda v: v.activity_panel and not v.sweep_panel, "未返回普通日常页，未重复点击。", 10)
         elif not view.activity_panel:
             self.tap(view, activity_entry)
+            r.sleep(MAIN_PAGE_WAIT_SECONDS)
             view = r.until(lambda v: v.activity_panel, "普通日常页未打开，未重复点击。", 10)
         for upward in (True, False):
             for attempt in range(MAX_SCROLLS + 1):
@@ -251,6 +254,7 @@ class PetBattle:
                 r.sleep(AUTO_RECHECK_SECONDS)
                 view = r.read()
             else:
+                r.sleep(SUBPAGE_WAIT_SECONDS)
                 r.emit("已点击自动战斗，不重复切换自动。")
                 return
 
@@ -258,15 +262,24 @@ class PetBattle:
         r = self.runner
         r.emit(f"召唤兽比斗第 {current + 1}/3 场：开始匹配，每5秒检查。")
         self.tap(view, lobby_target)
+        r.sleep(SUBPAGE_WAIT_SECONDS)
         view = self.wait(lambda v: combat_visible(v) and not matching_visible(v),
                          "比斗匹配超过2分钟，已暂停，未重复匹配。",
                          MATCH_TIMEOUT_SECONDS, MATCH_POLL_SECONDS)
-        self.enable_auto(view)
+        size = (view.width, view.height)
+        r.sleep(BATTLE_ENTRY_WAIT_SECONDS)
+        view = r.read()
+        r._check_tap_view(view)
+        if (view.width, view.height) != size:
+            raise QuizError("画面分辨率已变化，未点击自动战斗。")
+        if combat_visible(view):
+            self.enable_auto(view)
         r.emit("每30秒检查本场胜负结算，不操作技能或重复切换自动。")
         view = self.wait(lambda v: result_visible(v) and not combat_visible(v),
                          "比斗战斗超过10分钟，未确认结算，已暂停。",
                          BATTLE_TIMEOUT_SECONDS, BATTLE_POLL_SECONDS)
         self.tap(view, result_target)
+        r.sleep(SUBPAGE_WAIT_SECONDS)
         return r.until(lobby_visible, "结算点击后未返回开始匹配界面，未重复点击。", 15)
 
     def run(self):
@@ -281,12 +294,15 @@ class PetBattle:
                 raise QuizError("比斗日次数在等待期间变化，未领取。")
             return fresh.button
         self.tap(view, go)
+        r.sleep(SUBPAGE_WAIT_SECONDS)
         view = r.until(npc_visible, "等待小朱雀对话超时，未重复前往。", 45)
         self.tap(view, npc_option)
+        r.sleep(SUBPAGE_WAIT_SECONDS)
         view = r.until(lobby_visible, "NPC选择后未打开比斗界面，未重复点击。", 15)
         for current in range(expected, TOTAL):
             view = self.play_round(view, current)
         self.tap(view, lambda v: lobby_target(v, close=True))
+        r.sleep(SUBPAGE_WAIT_SECONDS)
         r.until(lambda v: not lobby_visible(v) and (v.activity_panel or "日常" in v.text((680, 78, 60, 28))),
                 "三场后比斗界面尚未关闭，未重复点击。", 10)
         _, verified = self.inspect()

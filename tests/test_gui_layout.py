@@ -155,13 +155,27 @@ class GuiLayoutTests(unittest.TestCase):
                 with patch.object(window, "run_command") as run:
                     window.start_daily()
                 self.assertEqual(run.call_args.args[0], "auto_daily")
-                self.assertEqual(set(run.call_args.kwargs["selected"]), set(window.daily_checks) - {"每日福利"})
-                self.assertFalse(window.daily_checks["每日福利"].isChecked())
-                window.daily_checks["每日福利"].setChecked(True)
+                self.assertEqual(set(run.call_args.kwargs["selected"]), set(window.daily_checks) - {"巅峰日报", "活跃度奖励"})
+                self.assertFalse(window.daily_checks["巅峰日报"].isChecked())
+                self.assertFalse(window.daily_checks["活跃度奖励"].isChecked())
+                for name, check in window.daily_checks.items():
+                    check.setChecked(name == "活跃度奖励")
+                with patch.object(window, "run_command") as rewards_run, patch.object(window, "quiz_options") as quiz:
+                    window.start_daily()
+                quiz.assert_not_called()
+                self.assertEqual(rewards_run.call_args.kwargs["selected"], ["活跃度奖励"])
+                window.daily_checks["巅峰日报"].setChecked(True)
+                with patch.object(window, "run_command") as combined, patch.object(window, "quiz_options") as quiz:
+                    window.start_daily()
+                quiz.assert_not_called()
+                self.assertEqual(combined.call_args.kwargs["selected"], ["巅峰日报", "活跃度奖励"])
+                for name, check in window.daily_checks.items():
+                    check.setChecked(name in run.call_args.kwargs["selected"])
+                self.assertTrue(window.daily_checks["每日福利"].isChecked())
+                window.daily_checks["每日福利"].setChecked(False)
                 with patch.object(window, "run_command") as welfare_run:
                     window.start_daily()
-                self.assertIn("每日福利", welfare_run.call_args.kwargs["selected"])
-                window.daily_checks["每日福利"].setChecked(False)
+                self.assertNotIn("每日福利", welfare_run.call_args.kwargs["selected"])
                 self.assertEqual(run.call_args.kwargs["task_interval_max"], 120)
                 self.assertEqual(window.daily_interval_max.minimum(), 10)
                 window.daily_interval_max.setValue(90)
@@ -267,6 +281,13 @@ class GuiLayoutTests(unittest.TestCase):
                             with self.subTest(size=(width, height), layout="text first"):
                                 answer_controls = window.random_percentage.parentWidget()
                                 self.assertEqual(answer_controls.title(), "答题控制")
+                                tasks = window.dali_check.parentWidget()
+                                self.assertAlmostEqual(tasks.width() / answer_controls.width(), 1, delta=0.1)
+                                checks = list(window.daily_checks.values())
+                                for left, right in zip(checks[::2], checks[1::2]):
+                                    self.assertEqual(left.y(), right.y())
+                                    self.assertLess(left.geometry().right(), right.x())
+                                self.assertLess(checks[-1].geometry().bottom(), window.daily_interval_max.y())
                                 for control in (window.preview_btn, window.execute_btn, window.auto_btn,
                                                 window.pause_btn, window.answer_summary, window.result_details_btn):
                                     self.assertIs(control.parentWidget(), answer_controls)
@@ -307,6 +328,7 @@ class GuiLayoutTests(unittest.TestCase):
         settings = dict.fromkeys(("adb_path", "address", "account_scope", "layout"), "")
         with patch.dict(os.environ, {"QT_QPA_PLATFORM": "offscreen"}), \
                 patch.object(gui_app, "local_settings", return_value=settings), \
+                patch.object(gui_app.DeviceBackend, "bank", return_value=[]), \
                 patch.object(QApplication, "exec", check_layout), \
                 patch.object(gui_app, "QApplication", return_value=QApplication.instance() or QApplication([])):
             self.assertEqual(gui_app.main(), 0)

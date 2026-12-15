@@ -72,8 +72,9 @@ class TreasureResultTests(unittest.TestCase):
                     self.session.click.assert_not_called()
 
     def test_result_after_automatic_digging_ends_task_wait_early(self):
-        frames = [result_view(), result_view(), result_view(), view("finished"), view("finished")]
-        with patch.object(self.runner, "read", side_effect=frames):
+        frames = iter([result_view, result_view, result_view,
+                       lambda: view("finished"), lambda: view("finished")])
+        with patch.object(self.runner, "read", side_effect=lambda **kwargs: next(frames)()):
             self.runner.wait_task("宝图任务")
         self.assertLess(self.clock.now, WAIT_SECONDS["宝图任务"])
         assert_confirm_click(self, self.session.click.call_args.args)
@@ -100,7 +101,7 @@ class TreasureResultTests(unittest.TestCase):
                         patch("daily_tasks.random.uniform", return_value=delay) as pause:
                     self.assertIs(self.runner.dismiss_dig_result(initial), closed)
                 pause.assert_called_once_with(.3, 1.)
-                self.assertLessEqual(self.clock.now - started, delay + .01)
+                self.assertAlmostEqual(self.clock.now - started, delay + 1, delta=.01)
                 point = self.session.click.call_args.args
                 assert_confirm_click(self, point, scale)
                 points.add(point)

@@ -8,10 +8,11 @@ from functools import lru_cache
 import numpy as np
 from PIL import Image
 
-from daily_tasks import DailyRunner, DailyStopped, DailyTimeout, compact
+from daily_tasks import (BATTLE_ENTRY_WAIT_SECONDS, MAIN_PAGE_WAIT_SECONDS, SUBPAGE_WAIT_SECONDS,
+                         DailyRunner, DailyStopped, DailyTimeout, compact)
 from local_vision import scaled_roi, template_matches
 from maa_adapter import ROOT
-from pet_battle import AUTO_BUTTON, auto_target as battle_auto_target, combat_visible
+from pet_battle import AUTO_BUTTON, AutoButtonNotFound, auto_target as battle_auto_target, combat_visible
 from quiz_core import QuizError
 from quiz_vision import INPUT_PAUSE_SECONDS
 from ring_tasks import DAILY_TAB, daily_tracker_selected
@@ -22,7 +23,10 @@ WINDOWS = ((12 * 60 + 20, 13 * 60), (18 * 60, 19 * 60))
 START_DELAY_MINUTES = 2
 MAX_CHECKS = 2
 CHECK_INTERVAL_SECONDS = 60
-MATCH_POLL_SECONDS = 10
+MATCH_POLL_SECONDS = 5
+BATTLE_LOAD_SECONDS = BATTLE_ENTRY_WAIT_SECONDS
+AUTO_READY_POLL_SECONDS = 1
+AUTO_READY_TIMEOUT_SECONDS = 15
 BATTLE_POLL_SECONDS = 30
 MATCH_TIMEOUT_SECONDS = 120
 BATTLE_TIMEOUT_SECONDS = 600
@@ -202,6 +206,7 @@ class WuyaoRunner(DailyRunner):
             return current
         self.emit("先切换右侧日常页签，确认选中后再检查武耀台任务。")
         self.tap(current, current.find("日常", DAILY_TAB), urgent=True)
+        self.sleep(SUBPAGE_WAIT_SECONDS)
         return self.until(lambda v: daily_tracker_selected(v) is True,
                           "右侧日常页签点击后仍未确认选中，已暂停，未重复点击。", 10)
 
@@ -220,30 +225,61 @@ class WuyaoRunner(DailyRunner):
     def enter(self, view):
         view = self.select_daily_tracker(view)
         self.tap_target(view, require_tracker)
+        self.sleep(MAIN_PAGE_WAIT_SECONDS)
         view = self.until(npc_visible, "前往武耀台后未确认真武道童，未重复前往。", 45)
         self.tap_target(view, npc_target)
+        self.sleep(SUBPAGE_WAIT_SECONDS)
         return self.until(lobby_visible, "NPC选择后未打开武耀台匹配页，未重复点击。", 15)
 
     def try_skill(self, view):
         # shortcut: tiny icon matching may skip low-resolution frames; recalibrate if real-device skips persist.
         try:
             self.tap_target(view, skill_target)
+            self.sleep(SUBPAGE_WAIT_SECONDS)
             view = self.until(lambda v: auto_active(v) and matches(v, "skill_choice", SKILL_CHOICE),
                               "额外技能菜单未识别，跳过。", 3)
             self.tap_target(view, lambda v: skill_target(v, choice=True))
+            self.sleep(SUBPAGE_WAIT_SECONDS)
             self.emit("已尝试选择技能菜单下排中间技能，继续等待战斗。")
         except QuizError as exc:
             self.check_stop()
             self.emit(f"额外技能操作未完成，继续主任务：{exc}")
 
+    def wait_battle_controls(self, view):
+        size = (view.width, view.height)
+        self.emit("已进入武耀台战斗，等待5秒加载，再每1秒检查自动按钮，最多追加等待15秒。")
+        self.sleep(BATTLE_LOAD_SECONDS)
+        deadline = time.monotonic() + AUTO_READY_TIMEOUT_SECONDS
+        while True:
+            current = self.read()
+            self._check_tap_view(current)
+            if (current.width, current.height) != size:
+                raise QuizError("画面分辨率已变化，未点击自动战斗。")
+            if time.monotonic() > deadline:
+                break
+            if auto_active(current) or result_visible(current) or lobby_visible(current):
+                return current
+            try:
+                auto_target(current)
+            except AutoButtonNotFound:
+                if time.monotonic() >= deadline:
+                    break
+                self.sleep(min(AUTO_READY_POLL_SECONDS, max(0, deadline - time.monotonic())))
+            else:
+                return current
+        raise DailyTimeout("战斗加载等待5秒后又检查15秒，仍未确认自动战斗按钮，已暂停，未点击。")
+
     def play_round(self, view, expected):
-        self.emit(f"武耀台剩余 {expected} 场：开始匹配，每10秒检查。")
+        self.emit(f"武耀台剩余 {expected} 场：开始匹配，每5秒检查。")
         self.tap_target(view, lambda v: match_target(v, expected))
+        self.sleep(SUBPAGE_WAIT_SECONDS)
         view = self.wait(lambda v: combat_visible(v) and not matching_visible(v),
                          "武耀台匹配超过2分钟，已暂停，未重复匹配。",
                          MATCH_TIMEOUT_SECONDS, MATCH_POLL_SECONDS)
-        if not auto_active(view):
+        view = self.wait_battle_controls(view)
+        if combat_visible(view) and not auto_active(view):
             self.tap_target(view, auto_target)
+            self.sleep(SUBPAGE_WAIT_SECONDS)
         view = self.until(lambda v: auto_active(v) or result_visible(v) or lobby_visible(v),
                           "未确认自动战斗已开启，已暂停，未重复切换。", 10)
         if auto_active(view):
@@ -254,6 +290,7 @@ class WuyaoRunner(DailyRunner):
                              BATTLE_TIMEOUT_SECONDS, BATTLE_POLL_SECONDS)
         if result_visible(view):
             self.tap_target(view, result_target)
+            self.sleep(SUBPAGE_WAIT_SECONDS)
             view = self.until(lambda v: lobby_visible(v) or world_visible(v),
                               "结算后未返回匹配页或主界面，未重复点击。", 15)
         if world_visible(view) and expected > 1:

@@ -3,9 +3,10 @@ import random
 import re
 import time
 
-from daily_tasks import DIALOG, TABLE, DailyRunner, DailyStopped, DailyView, compact
+from daily_tasks import (DIALOG, TABLE, MAIN_PAGE_WAIT_SECONDS, SUBPAGE_WAIT_SECONDS,
+                         DailyRunner, DailyStopped, DailyView, compact)
 from quiz_core import QuizError
-from quiz_vision import INPUT_PAUSE_SECONDS, ReadError, read_for_answer
+from quiz_vision import INPUT_PAUSE_SECONDS, DialogueBlocked, ReadError, read_for_answer
 
 
 QUESTION_ROI = (248, 165, 394, 69)
@@ -106,14 +107,17 @@ class ExamRunner(DailyRunner):
     def open_exam(self, view):
         if not view.activity_panel:
             self.tap_target(view, activity_entry)
+            self.sleep(MAIN_PAGE_WAIT_SECONDS)
             view = self.until(lambda v: v.activity_panel, "活动日常页未打开，未重复点击。", 10)
         if "乡试" not in view.text(TABLE):
             self.tap_target(view, expand_exam)
+            self.sleep(SUBPAGE_WAIT_SECONDS)
             view = self.until(lambda v: v.activity_panel and "乡试" in v.text(TABLE),
                               "科举分类未展开，未重复点击。", 10)
         if township_card(view) is None:
             return None
         self.tap_target(view, township_card)
+        self.sleep(SUBPAGE_WAIT_SECONDS)
         return self.until(lambda v: npc_visible(v) or notice_visible(v) or question_visible(v),
                           "等待乡试考官或考试页面超时，未重复领取。", 30)
 
@@ -124,11 +128,13 @@ class ExamRunner(DailyRunner):
             return view
         if npc_visible(view):
             self.tap_target(view, accept_exam)
+            self.sleep(SUBPAGE_WAIT_SECONDS)
             view = self.until(lambda v: notice_visible(v) or question_visible(v),
                               "乡试考前确认尚未出现，未重复点击考官。", 10)
         if notice_visible(view):
             self.emit("确认乡试须知：20题，答错每题加30秒，10分钟内通过可获省试资格。")
             self.tap_target(view, agree_notice)
+            self.sleep(SUBPAGE_WAIT_SECONDS)
             view = self.until(question_visible, "同意后未出现乡试题目，未重复同意。", 10)
         return view
 
@@ -142,6 +148,9 @@ class ExamRunner(DailyRunner):
                 raise QuizError("乡试等待可安全提交的新题超时（20秒），未盲点或重复提交：" + last_error)
             try:
                 observation = read_for_answer(self.quiz_reader)
+            except DialogueBlocked:
+                self.dismiss_dialogue(self.read())
+                continue
             except ReadError as exc:
                 if str(exc) != last_error:
                     self.emit("乡试题面暂未确认，继续识别：" + str(exc))

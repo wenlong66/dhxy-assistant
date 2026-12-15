@@ -4,6 +4,7 @@ from functools import lru_cache
 import numpy as np
 from PIL import Image
 
+from daily_tasks import SUBPAGE_WAIT_SECONDS
 from local_vision import scaled_roi, template_matches
 from maa_adapter import ROOT
 from quiz_core import QuizError
@@ -43,4 +44,5 @@ def dismiss_before_task(runner, view):
         return view
     runner.emit("遇到限时活动提示，关闭右上角X后继续原任务，不参与活动。")
     runner.tap(view, close_target(view), locate=close_target)
+    runner.sleep(SUBPAGE_WAIT_SECONDS)
     return runner.until(lambda v: not popup_visible(v), "限时活动提示关闭后仍遮挡，已暂停，未重复点击X。", 5)

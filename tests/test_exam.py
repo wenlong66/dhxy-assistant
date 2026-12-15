@@ -399,15 +399,47 @@ class ExamRunnerTests(unittest.TestCase):
         question = view(("第1/20题：岳阳楼", (250, 171, 200, 17)))
         with tempfile.TemporaryDirectory() as tmp:
             runner = self.runner(tmp)
-            runner.sleep = MagicMock()
-            runner.read = MagicMock(side_effect=[world, collapsed, collapsed, expanded, expanded,
-                                                npc(), npc(), notice(), notice(), question])
+            events = []
+            runner.sleep = MagicMock(side_effect=lambda seconds: events.append(("sleep", seconds)))
+            runner.session.click.side_effect = lambda *_: events.append(("click",))
+            pages = iter((world, collapsed, collapsed, expanded, expanded,
+                          npc(), npc(), notice(), notice(), question))
+
+            def read():
+                events.append(("read",))
+                return next(pages)
+
+            runner.read = MagicMock(side_effect=read)
             self.assertIs(runner.prepare_exam(world), question)
             self.assertEqual(runner.session.click.call_count, 5)
             self.assertEqual(runner.read.call_count, 10)
-            pauses = [call.args[0] for call in runner.sleep.call_args_list if .3 <= call.args[0] <= 1]
-            self.assertEqual(len(pauses), 5)
+            self.assertEqual([event[0] for event in events], ["sleep", "read", "click", "sleep", "read"] * 5)
+            self.assertEqual([events[index + 1][1] for index, event in enumerate(events) if event[0] == "click"],
+                             [1.0] * 5)
+            pauses = [call.args[0] for call in runner.sleep.call_args_list[::2]]
+            self.assertTrue(all(.3 <= pause <= 1 for pause in pauses))
             self.assertGreater(len(set(pauses)), 1)
+
+    def test_stop_during_each_navigation_delay_skips_the_first_post_click_capture(self):
+        initial_pages = (view(("日常", (690, 82, 40, 20)), ("活动", (770, 82, 40, 20))),
+                         activity(("科举", (260, 192, 38, 17))),
+                         activity(("乡试", (260, 192, 38, 17)), ("日次数：0/1", (315, 216, 85, 17)),
+                                  ("前往", (430, 225, 30, 17))), npc(), notice())
+        for initial in initial_pages:
+            with self.subTest(blocks=initial.blocks), tempfile.TemporaryDirectory() as tmp:
+                runner = self.runner(tmp)
+                runner.read = MagicMock(return_value=initial)
+                runner.save_metrics = MagicMock()
+
+                def sleep(seconds):
+                    if runner.session.click.called:
+                        raise DailyStopped()
+
+                runner.sleep = sleep
+                self.assertEqual(runner.run()["reason"], "stopped")
+                self.assertEqual(runner.read.call_count, 2)
+                runner.session.click.assert_called_once()
+                runner.answer_quiz.assert_not_called()
 
     def test_npc_notice_then_quiz_and_already_participated_stop(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -419,12 +451,14 @@ class ExamRunnerTests(unittest.TestCase):
             self.assertEqual([call.args[1] for call in runner.tap_target.call_args_list], [accept_exam, agree_notice])
             self.assertTrue(question_visible(question))
             runner = self.runner(tmp)
+            runner.sleep = MagicMock()
             runner.read = MagicMock(return_value=activity(("乡试", (260, 192, 38, 17)),
                                                          ("日次数：1/1", (315, 216, 85, 17))))
             result = runner.run()
             self.assertEqual(result["reason"], "needs_attention")
             self.assertEqual(result["submitted"], 0)
             runner.session.click.assert_not_called()
+            runner.sleep.assert_not_called()
 
 
 class ExamBackendTests(unittest.TestCase):

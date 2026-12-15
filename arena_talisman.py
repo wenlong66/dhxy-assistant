@@ -4,7 +4,7 @@ from functools import lru_cache
 import numpy as np
 from PIL import Image
 
-from daily_tasks import compact
+from daily_tasks import SUBPAGE_WAIT_SECONDS, compact
 from local_vision import scaled_roi, template_matches
 from maa_adapter import ROOT
 from quiz_core import QuizError
@@ -97,6 +97,7 @@ def use_arena_talisman(runner, view, card):
 
     runner.emit("首项为未完成竞技场，打开荷包查找竞字假日符。")
     runner.tap(view, locate_purse(view), locate=locate_purse)
+    runner.sleep(SUBPAGE_WAIT_SECONDS)
     current = runner.until(popup_visible, "符文须弥袋未打开，未重复点击荷包。", 10)
     used = False
     try:
@@ -105,9 +106,11 @@ def use_arena_talisman(runner, view, card):
         runner.emit("未找到唯一竞字卡片，关闭符文袋继续其他日常判断。")
         current = runner.view
     else:
+        runner.sleep(SUBPAGE_WAIT_SECONDS)
         current = runner.read()
         runner.tap(current, use_target(current), locate=use_target)
         used = True
         current = runner.read()
     runner.tap(current, close_target(current), locate=close_target)
+    runner.sleep(SUBPAGE_WAIT_SECONDS)
     return used

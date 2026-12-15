@@ -5,8 +5,9 @@ import random
 import re
 import time
 
-from daily_tasks import DailyRunner, DailyStopped, compact
-from local_vision import color_fraction, scaled_roi
+from daily_tasks import (BATTLE_ENTRY_WAIT_SECONDS, MAIN_PAGE_WAIT_SECONDS, SUBPAGE_WAIT_SECONDS,
+                         DIALOGUE_NAME as QUIZ_FAILURE_NAME, DailyRunner, DailyStopped, compact)
+from local_vision import DIALOGUE_DISMISS as QUIZ_FAILURE_DISMISS, color_fraction, scaled_roi
 from quiz_core import QuizError
 from quiz_vision import INPUT_PAUSE_SECONDS, ReadError, join_blocks
 from puzzle_tasks import PuzzleSolver, puzzle_visible
@@ -26,8 +27,7 @@ QUIZ_RETRY_FAST_POLL_SECONDS = 10.0
 MONSTER_ACTIONS = {"夺魄妖王": "看你往哪里跑。", "斗志幻影": "切磋一番"}
 MONSTER_TITLE = (575, 170, 150, 40)
 MONSTER_OPTIONS = (535, 275, 245, 115)
-QUIZ_FAILURE_NAME = (430, 290, 160, 30)
-QUIZ_FAILURE_DISMISS = (260, 395, 290, 55)
+QUIZ_FAILURE_NPCS = ("诗词鬼", "歌王", "问题鬼")
 DAILY_TAB = (680, 78, 60, 28)
 EVENTS_TAB = (755, 78, 65, 28)
 TAB_BRIGHTNESS = 150
@@ -61,7 +61,7 @@ def daily_tracker_selected(view):
 
 
 def quiz_failure_visible(view):
-    return compact(view.text(QUIZ_FAILURE_NAME)) in ("诗词鬼", "歌王", "问题鬼")
+    return compact(view.text(QUIZ_FAILURE_NAME)) in QUIZ_FAILURE_NPCS
 
 
 def monster_dialog(view):
@@ -189,6 +189,8 @@ def quiz_visible(view):
 
 
 class RingRunner(DailyRunner):
+    reserved_dialogues = QUIZ_FAILURE_NPCS
+
     def __init__(self, session, runtime_dir, should_stop, on_result=None, *, answer_quiz=None,
                  on_quiz_retry=None, vision_options=None, quiz_poll_seconds=None):
         super().__init__(session, runtime_dir, should_stop, on_result, vision_options=vision_options)
@@ -226,6 +228,7 @@ class RingRunner(DailyRunner):
             self.emit("日常页签尚未选中，重新确认后再切换一次。" if attempt
                       else "先切换右侧日常页签，再检查可见的200环任务。")
             self.tap(current, current.find("日常", DAILY_TAB), urgent=True)
+            self.sleep(SUBPAGE_WAIT_SECONDS)
             if attempt + 1 < MAX_DAILY_TAB_CLICKS:
                 view = self.read()
         return self.until(lambda v: handin_visible(v) or quiz_visible(v) or quiz_failure_visible(v)
@@ -285,20 +288,23 @@ class RingRunner(DailyRunner):
             self.emit("点击前任务或页面正在推进，取消本次点击，继续截图检查。")
             return current, False
         self.tap(current, fresh[1], urgent=True)  # The ordinary pause already preceded this fresh localization.
+        self.sleep(MAIN_PAGE_WAIT_SECONDS)
         return current, True
 
     def open_ring(self, view):
         if view.sweep_panel:
             self.tap(view, view.find("返回", (700, 430, 65, 38)))
+            self.sleep(SUBPAGE_WAIT_SECONDS)
             view = self.until(lambda v: v.activity_panel, "尚未退出扫帚列表。", 10)
         if not view.activity_panel:
             if not world_visible(view):
                 raise QuizError("请从游戏主界面、活动面板或200环答题界面启动。")
             self.tap(view, (8, 108, 42, 42))
+            self.sleep(MAIN_PAGE_WAIT_SECONDS)
             view = self.until(lambda v: v.activity_panel, "未打开活动面板，未重复点击。", 10)
         if RING_NAME not in view.text(ACTIVITY_GRID):
             self.tap(view, view.find("周月常", (250, 50, 462, 65)))
-            self.sleep(1)
+            self.sleep(SUBPAGE_WAIT_SECONDS)
             view = self.read()
         for attempt in range(MAX_SCROLLS + 1):
             entry = ring_activity_entry(view)
@@ -308,7 +314,7 @@ class RingRunner(DailyRunner):
                 break
             self.emit(f"在周月常中向上滑动寻找200环（{attempt + 1}/{MAX_SCROLLS}）。")
             self.scroll(view)
-            self.sleep(1)
+            self.sleep(SUBPAGE_WAIT_SECONDS)
             view = self.read()
         raise QuizError("滑动后仍未找到完整的200环卡片，已暂停，请提供当前活动列表截图。")
 
@@ -319,6 +325,7 @@ class RingRunner(DailyRunner):
             raise QuizError("200环卡片或领取次数在等待期间变化，未点击前往。")
         self.emit("已找到200环任务链，点击前往。")
         self.tap(current, entry[1], urgent=True)
+        self.sleep(SUBPAGE_WAIT_SECONDS)
         if quota[0] < quota[1]:
             current = self.until(claim_npc_visible, "前往后未确认护园大将对话，未重复点击。")
             return self.claim_ring(current)
@@ -342,6 +349,7 @@ class RingRunner(DailyRunner):
         button = current.find(CLAIM_OPTION, CLAIM_NPC_OPTIONS)
         self.emit("已确认护园大将的领取选项，点击领取新的200环任务。")
         self.tap(current, button, urgent=True)
+        self.sleep(SUBPAGE_WAIT_SECONDS)
         return self.until(lambda v: not claim_npc_visible(v) and ring_started(v),
                           "领取后未确认新的200环追踪或任务画面，未重复领取。")
 
@@ -360,6 +368,7 @@ class RingRunner(DailyRunner):
                 or (current.width, current.height) != (view.width, view.height)):
             raise QuizError("战斗怪对话在等待期间变化，未点击。")
         self.tap(current, button, urgent=True)
+        self.sleep(BATTLE_ENTRY_WAIT_SECONDS)
         return self.until(lambda v: monster_dialog(v) is None,
                           "开战后对话仍未关闭，已暂停，未重复点击。", 10)
 
@@ -374,7 +383,7 @@ class RingRunner(DailyRunner):
             raise QuizError("200环本题没有可提交答案，已暂停：" + str(reason))
         self.emit("本题已提交一次；可靠正确标记已交给统一答题逻辑处理。")
         return self.until(lambda v: not quiz_visible(v), "答题后弹窗仍未关闭，未重复提交。", 10,
-                          poll_seconds=self.quiz_poll_seconds)
+                          poll_seconds=self.quiz_poll_seconds, dismiss_dialogue=True)
 
     def hand_in_skill_book(self, view):
         self.check_stop()
@@ -387,6 +396,7 @@ class RingRunner(DailyRunner):
                     return current
                 raise QuizError("技能书任务的路人对话在等待期间变化，未点击。")
             self.tap(current, button, urgent=True)
+            self.sleep(SUBPAGE_WAIT_SECONDS)
             view = self.until(lambda v: handin_popup(v) or (skill_book_dialog(v) is None and ring_started(v)),
                               "未确认200环选项后的任务画面，未重复点击200环选项。", 10)
         if not skill_book_popup(view):
@@ -399,6 +409,7 @@ class RingRunner(DailyRunner):
             raise QuizError("待上交技能书在等待期间变化，未上交。")
         self.emit(f"已确认技能书「{item}」及可用上交按钮，上交1本后等待游戏自动续环。")
         self.tap(current, SKILL_BOOK_SUBMIT_BUTTON, urgent=True)
+        self.sleep(SUBPAGE_WAIT_SECONDS)
         return self.until(lambda v: not handin_visible(v) and ring_started(v),
                           "技能书上交后未确认返回任务画面，已暂停，未重复上交。", 10)
 
@@ -419,6 +430,8 @@ class RingRunner(DailyRunner):
                 "diagnostics": str(self.folder)}
 
     def completed(self, message):
+        if self.view is not None:
+            self.dismiss_dialogue(self.view)
         self.emit(message)
         return {"reason": "completed", "progress": 200, "message": message}
 
@@ -523,6 +536,8 @@ class RingRunner(DailyRunner):
                         continue
                     entry_pending = False
                     deadline = time.monotonic() + STALL_SECONDS
+                    view = self.read()
+                    continue
                 previous = tracked[0] if is_world else None
                 if not final_missing and time.monotonic() >= deadline:
                     return self.pause(progress)

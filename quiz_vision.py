@@ -15,7 +15,7 @@ from pathlib import Path
 
 import numpy as np
 
-from local_vision import contains
+from local_vision import contains, dialogue_panel
 from quiz_core import OCR_SIGNIFICANT_TEXT, Question, QuizError, QuizStore, digest, game_day, normalize
 from quiz_feedback import correct_choice
 
@@ -29,6 +29,10 @@ UNREADABLE_CHARACTERS = re.compile(r"[�□▯]")
 
 class ReadError(QuizError):
     """An unreadable or changing frame that can be retried before any click."""
+
+
+class DialogueBlocked(ReadError):
+    """The automatic task, not the quiz reader, may dismiss this overlay."""
 
 
 @dataclass(frozen=True)
@@ -280,6 +284,8 @@ class QuizReader:
     def inspect(self, *, fast_reject=False):
         frame = self.session.capture()
         captured_at = time.monotonic()
+        if dialogue_panel(frame):
+            raise DialogueBlocked("底部 NPC 对白遮挡题目，未提交答案。")
         height, width = frame.shape[:2]
         rois = self.layout.scaled(width, height)
         first_label = None
@@ -302,7 +308,7 @@ class QuizReader:
         try:
             frame, captured, fields, rois = self.inspect()
             return self.parse(fields, (frame.shape[1], frame.shape[0]), captured, frame)
-        except QuestionReadError:
+        except ReadError:
             raise
         except QuizError as exc:
             raise ReadError(str(exc)) from exc

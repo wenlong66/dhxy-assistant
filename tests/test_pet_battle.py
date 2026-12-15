@@ -40,7 +40,7 @@ class Session:
         self.clock, self.current = clock, current
         self.scene = "world"
         self.ready_at = 0
-        self.clicks = []
+        self.clicks, self.captures = [], []
         self.execute = True
 
     def frame(self):
@@ -56,7 +56,9 @@ class Session:
         return view(self.scene, self.current)
 
     def capture(self):
-        return self.frame().frame
+        current = self.frame()
+        self.captures.append((self.scene, self.clock.now))
+        return current.frame
 
     def ocr(self, frame, roi):
         return self.frame().blocks
@@ -230,6 +232,59 @@ class PetBattleTests(unittest.TestCase):
         close = self.session.clicks[-2]
         self.assertTrue(693 < close[2] < 728 and 39 < close[3] < 74)
 
+    def test_transition_checks_use_main_subpage_and_battle_entry_waits(self):
+        self.pet.run()
+        for scene, clicked, *_ in self.session.clicks:
+            captured = next(t for _, t in self.session.captures if t > clicked)
+            expected = 1
+            self.assertAlmostEqual(captured - clicked, expected, delta=.01, msg=scene)
+        for index, (scene, captured) in enumerate(self.session.captures):
+            if scene == "combat" and self.session.captures[index - 1][0] != "combat":
+                self.assertAlmostEqual(self.session.captures[index + 1][1] - captured, 5, delta=.01)
+        matching = [t for scene, t in self.session.captures if scene == "matching"]
+        self.assertTrue(any(abs(b - a - 5) < .01 for a, b in zip(matching, matching[1:])))
+
+    def test_stop_during_transition_wait_prevents_new_capture_or_input(self):
+        for seconds, scene in ((1, "activity"), (1, "matching"), (5, "combat")):
+            with self.subTest(seconds=seconds):
+                session = Session(self.clock)
+                runner = DailyRunner(session, self.runner.folder.parent, lambda: False)
+                pet = PetBattle(runner)
+                sleep = runner.sleep
+                stopped_after = []
+                def pause(delay):
+                    if delay == seconds and session.scene == scene:
+                        stopped_after.append((len(session.captures), len(session.clicks)))
+                        deadline = self.clock.now + .2
+                        runner.should_stop = lambda: self.clock.now >= deadline
+                    sleep(delay)
+                with patch.object(runner, "sleep", side_effect=pause):
+                    with self.assertRaises(DailyStopped):
+                        pet.run()
+                self.assertEqual(stopped_after, [(len(session.captures), len(session.clicks))])
+                self.assertFalse(any(c[0] == "combat" for c in session.clicks))
+
+    def test_battle_load_refresh_rejects_stale_resized_frames_or_skips_finished_battle(self):
+        for fault in ("stale", "size", "result"):
+            with self.subTest(fault=fault):
+                self.runner.session.click = MagicMock()
+                def read():
+                    current = view("result" if fault == "result" else "combat", scale=2 if fault == "size" else 1)
+                    if fault == "stale":
+                        current.captured_at -= 11
+                    return current
+                with patch.object(self.pet, "tap"), \
+                        patch.object(self.pet, "wait", side_effect=lambda *args: view("combat") if args[-1] == 5 else view("result")), \
+                        patch.object(self.runner, "read", side_effect=read), \
+                        patch.object(self.runner, "until", side_effect=lambda *args: view("lobby")), \
+                        patch.object(self.pet, "enable_auto") as enable:
+                    if fault == "result":
+                        self.pet.play_round(view("lobby"), 0)
+                    else:
+                        with self.assertRaises(QuizError):
+                            self.pet.play_round(view("lobby"), 0)
+                enable.assert_not_called()
+
     def test_existing_progress_only_fills_remaining_and_completed_never_goes_to_npc(self):
         for current in (1, 2, 3):
             with self.subTest(current=current):
@@ -311,16 +366,22 @@ class PetBattleTests(unittest.TestCase):
                 hidden = view("combat")
                 hidden = DailyView(np.zeros_like(hidden.frame), hidden.blocks)
                 retry = view("combat") if recovered else hidden
-                frames = [view("lobby"), retry, *([view("combat")] if recovered else []), view("result")]
+                frames = iter([view("lobby"), hidden, retry,
+                               *([view("combat")] if recovered else []), view("result")])
+                def read():
+                    current = next(frames)
+                    return DailyView(current.frame, current.blocks)
+                def waited(*args):
+                    return DailyView(hidden.frame, hidden.blocks) if args[-1] == 5 else view("result")
                 self.runner.session.click = MagicMock()
-                with patch.object(self.runner, "read", side_effect=frames), \
-                        patch.object(self.pet, "wait", side_effect=[hidden, view("result")]) as wait, \
+                with patch.object(self.runner, "read", side_effect=read), \
+                        patch.object(self.pet, "wait", side_effect=waited) as wait, \
                         patch.object(self.runner, "until", return_value=view("lobby")), \
                         patch.object(self.runner, "sleep", wraps=self.runner.sleep) as sleep:
                     result = self.pet.play_round(view("lobby"), 0)
                 self.assertTrue(lobby_visible(result))
                 self.assertEqual(self.runner.session.click.call_count, 3 if recovered else 2)
-                self.assertEqual(sum(call.args == (5,) for call in sleep.call_args_list), 1)
+                self.assertEqual(sum(call.args == (5,) for call in sleep.call_args_list), 2)
                 self.assertEqual(wait.call_args_list[-1].args[-1], 30)
 
     def test_auto_disappears_during_click_pause_then_retry_never_uses_old_target(self):
@@ -552,7 +613,7 @@ class PetBattleTests(unittest.TestCase):
                         uniform.assert_not_called()
                     run_pet.assert_called_once()
                     self.assertEqual([call.args[0] for call in sleep.call_args_list],
-                                     [interval[1]] if interval else [.5])
+                                     [interval[1]] if interval else [1])
 
     def test_completed_pet_at_end_never_runs_or_adds_task_interval(self):
         guild = Card("帮派任务", 20, 20, "", None)

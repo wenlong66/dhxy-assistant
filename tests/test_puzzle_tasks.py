@@ -231,9 +231,11 @@ class PuzzleRunnerTests(unittest.TestCase):
 
     def test_success_clicks_two_tiles_then_returns_to_activity(self):
         self.feed(puzzle(), puzzle(), puzzle(), screen())
+        started = self.now
         with patch("puzzle_tasks.random.uniform", return_value=.5) as delay:
             returned = self.solver.run(puzzle())
         self.assertFalse(puzzle_visible(returned))
+        self.assertAlmostEqual(self.now - started, 2 * .5 + 1)
         self.assertEqual(delay.call_args_list, [unittest.mock.call(.3, 1.0)] * 2)
         assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list],
                                TILE_BOXES[1], TILE_BOXES[3])
@@ -253,10 +255,11 @@ class PuzzleRunnerTests(unittest.TestCase):
         current = puzzle((0, 1, 2, 3), used=1)
         unreadable = DailyView(current.frame, [b for b in current.blocks if "秒" not in b.text])
         self.feed(puzzle(), puzzle(), puzzle(), unreadable)
-        started = self.now
+        clicked_at = []
+        self.session.click.side_effect = lambda *p: clicked_at.append(self.now)
         with self.assertRaisesRegex(QuizError, "计划已执行完毕.*仍在倒计时"):
             self.solver.run(puzzle())
-        self.assertGreaterEqual(self.now - started, 5)
+        self.assertAlmostEqual(self.now - clicked_at[-1], 5)
         self.assertEqual(self.session.click.call_count, 2)
 
     def test_unreadable_timer_before_click_still_prevents_input(self):
@@ -355,7 +358,7 @@ class PuzzleRunnerTests(unittest.TestCase):
         self.assertEqual(delay.call_args_list, [click_pause, click_pause, settle_pause,
                                                click_pause, click_pause, settle_pause,
                                                click_pause, click_pause])
-        self.assertAlmostEqual(self.now - started, 5.8)
+        self.assertAlmostEqual(self.now - started, 5.8 + 1)
         self.assertEqual(self.session.click.call_count, 6)
 
     def test_initial_plan_finishes_before_checking_result_despite_pixel_drift(self):

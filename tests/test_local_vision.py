@@ -262,9 +262,10 @@ class LocalDailyTests(unittest.TestCase):
             self.runner.read()
         self.session.ocr.assert_not_called()
 
-    def test_confirmed_tasks_probe_every_five_seconds_by_default(self):
+    def test_all_four_daily_tasks_probe_every_ten_seconds(self):
         finished = view("finished")
-        for name, seconds in (("帮派任务", 420), ("师门任务", 540), ("五环任务", 180), ("宝图任务", 300)):
+        for name, seconds, interval in (("帮派任务", 480, 10), ("师门任务", 540, 10),
+                                        ("五环任务", 180, 10), ("宝图任务", 300, 10)):
             with self.subTest(task=name), patch.dict(os.environ, {}, clear=True):
                 clock = Clock()
                 captured_at = Mock()
@@ -279,11 +280,41 @@ class LocalDailyTests(unittest.TestCase):
                      patch.object(runner, "stable_list", return_value=(finished, finished.cards())) as verify:
                     runner.wait_task(name)
                 times = [call.args[0] for call in captured_at.call_args_list]
-                self.assertEqual(len(times), seconds // 5 - 1)
+                self.assertEqual(len(times), seconds // interval - 1)
                 for previous, current in zip([0, *times], times):
-                    self.assertAlmostEqual(current - previous, 5, delta=0.002)
+                    self.assertAlmostEqual(current - previous, interval, delta=0.002)
+                self.assertAlmostEqual(clock.now, seconds, delta=.002)
                 verify.assert_called_once_with()
                 session.click.assert_not_called()
+
+    def test_guild_incomplete_at_eight_minutes_pauses_without_grace_or_pickup(self):
+        for early_hint in (False, True):
+            with self.subTest(early_hint=early_hint):
+                clock = Clock()
+                session = Mock()
+                runner = DailyRunner(session, Path(self.tmp.name), lambda: False)
+                def pending_list():
+                    pending = view("after_arena")
+                    return pending, pending.cards()
+                def dismiss(current, **kwargs):
+                    runner.dismissed_dialogue = "英雄今天的任务已完成，记得明天再来帮忙啊"
+                    return current
+                with patch("daily_tasks.time.monotonic", clock.monotonic), \
+                        patch("daily_tasks.time.sleep", clock.sleep), \
+                        patch.object(runner, "read", side_effect=lambda: view("guild_end" if early_hint else "five_end")), \
+                        patch.object(runner, "dismiss_dialogue", side_effect=dismiss) as close, \
+                        patch.object(runner, "stable_list", side_effect=pending_list) as check:
+                    with self.assertRaisesRegex(QuizError, "8 分钟"):
+                        runner.wait_task("帮派任务")
+                self.assertAlmostEqual(clock.now, 480, delta=.002)
+                self.assertGreaterEqual(check.call_count, 1)
+                if early_hint:
+                    close.assert_called_once()
+                    self.assertGreater(check.call_count, 1)
+                else:
+                    close.assert_not_called()
+                    session.click.assert_not_called()
+                self.assertTrue(all(call.args[0] > 700 for call in session.click.call_args_list))
 
     def test_stop_interrupts_confirmed_task_wait_without_capture(self):
         from daily_tasks import DailyStopped
@@ -314,7 +345,7 @@ class LocalDailyTests(unittest.TestCase):
         clock = Clock()
         runner = DailyRunner(self.session, Path(self.tmp.name), lambda: False)
         with patch("daily_tasks.time.monotonic", clock.monotonic), patch("daily_tasks.time.sleep", clock.sleep), \
-             patch.object(runner, "read", side_effect=lambda: view("five_end")), \
+             patch.object(runner, "read", side_effect=lambda **kwargs: view("five_end")), \
              patch.object(runner, "stable_list", side_effect=lambda: (view("finished"), view("finished").cards())):
             runner.wait_task("五环任务")
         self.assertGreaterEqual(clock.now, 180)
@@ -329,7 +360,7 @@ class LocalDailyTests(unittest.TestCase):
              patch.object(runner, "read", return_value=view("dig_popup")) as read, \
              patch.object(runner, "stable_list", return_value=(finished, finished.cards())) as verify:
             runner.wait_task("宝图任务")
-        self.assertEqual(clock.now, 5)
+        self.assertAlmostEqual(clock.now, 10, delta=.002)
         read.assert_called_once_with()
         verify.assert_called_once_with()
         self.session.click.assert_not_called()

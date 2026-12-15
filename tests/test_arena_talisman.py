@@ -175,7 +175,7 @@ class ArenaTalismanTests(unittest.TestCase):
                 self.assertTrue(a.use_arena_talisman(runner, view, card))
             self.assertEqual(pause.call_count, 4)
             self.assertTrue(all(call.args == (.3, 1.) for call in pause.call_args_list))
-            self.assertAlmostEqual(self.clock.now - started, delay * 4)
+            self.assertAlmostEqual(self.clock.now - started, delay * 4 + 3 * 1, delta=.01)
             assert_clicks_in_boxes(self, [p[1:] for p in session.clicks], a.PURSE,
                                    (397, 150, 43, 24), (548, 347, 49, 18), a.CLOSE)
             points.add(session.clicks[0][1:])
@@ -212,10 +212,15 @@ class ArenaTalismanTests(unittest.TestCase):
                 runner = self.runner(session)
                 current, card = self.start(runner)
                 original_sleep = runner.sleep
+                selection_waits = 0
 
                 def sleep(seconds):
+                    nonlocal selection_waits
                     original_sleep(seconds)
                     if session.scene != "selected":
+                        return
+                    selection_waits += 1
+                    if selection_waits == 1:  # Skip the post-selection transition wait; change during use recheck.
                         return
                     if change == "page":
                         session.blank = True

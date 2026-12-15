@@ -7,7 +7,7 @@ from unittest.mock import MagicMock, patch
 
 import numpy as np
 
-from daily_tasks import Card, DailyRunner, DailyStopped, DailyView
+from daily_tasks import Card, DailyRunner, DailyStopped, DailyTimeout, DailyView
 from daily_welfare import (CARD_FLIP_WAIT_SECONDS, CLOSE_BUTTON, DONATE_BUTTON, DRAW_CARDS,
                            DRAW_CLOSE_BUTTON, DRAW_GRID, FIRST_ITEM_TEXT, NAME, PLUS_BUTTON,
                            SELECTED_EDGE, DailyWelfare, donate_target, donation_card,
@@ -63,8 +63,70 @@ class DailyWelfareTests(unittest.TestCase):
         activity = view("activity")
         for count in ("", "日次数：0/10"):
             blocks = [TextBlock(count if "日次数" in b.text else b.text, b.score, b.box) for b in activity.blocks]
-            with self.assertRaisesRegex(QuizError, "日次数未读清"):
-                donation_card(DailyView(activity.frame, blocks))
+            for read_card in (donation_card, draw_card):
+                with self.subTest(count=count, reader=read_card.__name__):
+                    card = read_card(DailyView(activity.frame, blocks))
+                    self.assertIsNone(card.current)
+                    self.assertFalse(card.done)
+                    self.assertEqual(card.action, "前往")
+
+    def test_unreadable_counter_never_borrows_neighbor_button_or_accepts_duplicates(self):
+        original = view("activity")
+        for read_card in (donation_card, draw_card):
+            own = read_card(original).button
+            for scenario in ("missing", "duplicate"):
+                with self.subTest(reader=read_card.__name__, scenario=scenario):
+                    blocks = [b for b in original.blocks if "日次数" not in b.text
+                              and (scenario != "missing" or b.box != own)]
+                    if scenario == "duplicate":
+                        blocks = [*blocks, TextBlock("前往", .99, own)]
+                    with self.assertRaisesRegex(QuizError, "前往按钮无法唯一确认"):
+                        read_card(DailyView(original.frame, blocks))
+
+    def test_counter_dropout_does_not_block_pending_card_stability(self):
+        original = view("activity")
+        missing = DailyView(original.frame, [b for b in original.blocks if "日次数" not in b.text])
+        for read_card in (donation_card, draw_card):
+            with self.subTest(reader=read_card.__name__), tempfile.TemporaryDirectory() as folder:
+                runner = DailyRunner(MagicMock(), Path(folder), lambda: False)
+                with patch.object(runner, "read", side_effect=[original, missing]) as read, \
+                        patch.object(runner, "sleep"):
+                    current, card = DailyWelfare(runner).inspect(read_card)
+                self.assertIs(current, missing)
+                self.assertIsNone(card.current)
+                self.assertFalse(card.done)
+                self.assertEqual(read.call_count, 2)
+
+    def test_pending_entry_rechecks_button_not_counter_readability_before_click(self):
+        for method, read_card in (("donate", donation_card), ("draw", draw_card)):
+            for scenario in ("missing_to_zero", "zero_to_missing", "completed", "no_button", "duplicate_button"):
+                with self.subTest(method=method, scenario=scenario), tempfile.TemporaryDirectory() as folder:
+                    session = MagicMock()
+                    runner = DailyRunner(session, Path(folder), lambda: False)
+                    welfare = DailyWelfare(runner)
+                    known = view("activity")
+                    missing = DailyView(known.frame, [b for b in known.blocks if "日次数" not in b.text])
+                    original = known if scenario == "zero_to_missing" else missing
+                    fresh = missing if scenario == "zero_to_missing" else known
+                    if scenario == "completed":
+                        fresh = view("activity", done=True)
+                    elif scenario == "no_button":
+                        fresh = DailyView(known.frame, [b for b in known.blocks if b.text != "前往"])
+                    elif scenario == "duplicate_button":
+                        button = next(b for b in known.blocks if b.text == "前往")
+                        fresh = DailyView(known.frame, [*known.blocks, button,
+                                          TextBlock("前往", .99, (425, 309, 40, 20))])
+                    with patch.object(welfare, "inspect", return_value=(original, read_card(original))), \
+                            patch.object(runner, "read", return_value=fresh), patch.object(runner, "sleep"), \
+                            patch.object(runner, "until", side_effect=DailyTimeout("入口点击后测试结束")):
+                        if scenario in ("missing_to_zero", "zero_to_missing"):
+                            with self.assertRaisesRegex(DailyTimeout, "入口点击后测试结束"):
+                                getattr(welfare, method)()
+                            session.click.assert_called_once()
+                        else:
+                            with self.assertRaises(QuizError):
+                                getattr(welfare, method)()
+                            session.click.assert_not_called()
 
     def test_item_selection_clicks_name_band_never_icon_at_two_scales(self):
         icon_box = (356, 138, 44, 44)
@@ -221,7 +283,7 @@ class DailyWelfareTests(unittest.TestCase):
         with patch("daily_welfare.random.choice", return_value=DRAW_CARDS[-1]) as choose:
             self.assertTrue(welfare.draw())
         choose.assert_called_once_with(DRAW_CARDS)
-        self.assertEqual(events[1], ("sleep", CARD_FLIP_WAIT_SECONDS))
+        self.assertEqual(events[1:3], [("sleep", 1), ("sleep", CARD_FLIP_WAIT_SECONDS)])
         self.assertEqual(CARD_FLIP_WAIT_SECONDS, 8)
         pick = welfare.tap.call_args_list[1].args[1]
         self.assertEqual(pick(view("draw")), DRAW_CARDS[-1])
@@ -239,10 +301,10 @@ class DailyWelfareTests(unittest.TestCase):
         welfare.inspect = MagicMock(return_value=(view("activity"),
                                     Card(NAME, 0, 1, "前往", (425, 309, 40, 20))))
         runner.until.return_value = view("draw")
-        runner.sleep.side_effect = DailyStopped()
+        runner.sleep.side_effect = [None, DailyStopped()]
         with self.assertRaises(DailyStopped), patch("daily_welfare.random.choice") as choose:
             welfare.draw()
-        runner.sleep.assert_called_once_with(8)
+        self.assertEqual([call.args[0] for call in runner.sleep.call_args_list], [1, 8])
         self.assertEqual(welfare.tap.call_count, 1)
         choose.assert_not_called()
 
@@ -309,10 +371,8 @@ class DailyWelfareTests(unittest.TestCase):
                 targets = [call.args[1] for call in welfare.tap.call_args_list]
                 self.assertEqual(targets[1:], [home_npc_target,
                                  *([] if was_training else [home_start_target]), home_close_target])
-                if was_training:
-                    runner.sleep.assert_not_called()
-                else:
-                    runner.sleep.assert_called_once_with(5)
+                waits = [1, 1, *([] if was_training else [5]), 1]
+                self.assertEqual([call.args[0] for call in runner.sleep.call_args_list], waits)
 
     def test_welfare_only_and_mixed_selection_do_not_enter_broom_for_welfare(self):
         with tempfile.TemporaryDirectory() as folder:

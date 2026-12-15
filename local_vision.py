@@ -139,6 +139,26 @@ def color_fraction(frame, roi, lower, upper):
     return float(np.all((pixels >= lo) & (pixels <= hi), axis=2).mean())
 
 
+DIALOGUE_DISMISS = (260, 395, 290, 55)
+
+
+def dialogue_panel(frame):
+    """Bottom narration: bronze nameplate, gold name, white speech and dark lower panel."""
+    if not isinstance(frame, np.ndarray):
+        return False  # OCR-only replays have no pixels to authorize dismissal.
+    height, width = frame.shape[:2]
+
+    def coverage(box, low, high):
+        return color_fraction(frame, scaled_roi(box, width, height), low, high)
+
+    return (coverage((444, 297, 82, 20), (25, 55, 85), (160, 175, 225)) > .60
+            and coverage((464, 297, 79, 20), (100, 180, 205), (210, 255, 255)) > .02
+            and coverage((74, 337, 66, 22), (130, 155, 155), (255, 255, 255)) > .02
+            and coverage(DIALOGUE_DISMISS, (0, 0, 0), (75, 75, 75)) > .95
+            # Choice menus have a cream panel; sidebar text alone is not an option.
+            and coverage((555, 285, 230, 50), (110, 160, 180), (225, 255, 255)) < .50)
+
+
 class RegionOCR:
     """A per-run LRU with exact comparisons, fixed TTL and explicit invalidation.
 

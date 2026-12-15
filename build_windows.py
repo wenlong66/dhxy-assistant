@@ -23,6 +23,7 @@ RELEASE_FILES = (
     "assets/pet_battle/broom_return.png",
     *(f"assets/wuyao/{name}.png" for name in ("active", "skill", "skill_choice", "victory")),
     "assets/activity_popup/header.png", "assets/activity_popup/close.png",
+    *(f"assets/peak_report/{name}.png" for name in ("close", "turn", "gift", "stamp")),
     *(f"assets/arena_talisman/{name}.png" for name in ("purse", "arena_mark", "close")),
     *(f"assets/daily_welfare/{name}.png" for name in ("plus", "donate", "close", "draw_backs", "draw_close",
                                                    "mount_last", "mount_empty", "wash_free", "wash_close",

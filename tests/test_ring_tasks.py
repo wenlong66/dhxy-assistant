@@ -213,10 +213,53 @@ class RingRunnerTests(unittest.TestCase):
         self.runner.answer_quiz.assert_not_called()
         assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list], (628, 289, 67, 23))
 
+    def test_both_monster_actions_wait_five_seconds_before_first_post_click_capture(self):
+        for kind in ("monster", "illusion"):
+            with self.subTest(kind=kind):
+                self.session.click.reset_mock()
+                clicked_at, captured_at, waits = [], [], []
+                self.session.click.side_effect = lambda *_: clicked_at.append(self.now)
+                original_sleep = self.runner.sleep
+
+                def read():
+                    captured_at.append(self.now)
+                    return screen(kind if len(captured_at) == 1 else "battle")
+
+                def sleep(seconds):
+                    waits.append(seconds)
+                    original_sleep(seconds)
+
+                with patch.object(self.runner, "read", side_effect=read), \
+                        patch.object(self.runner, "sleep", side_effect=sleep):
+                    self.runner.start_monster_battle(screen(kind))
+                self.assertAlmostEqual(captured_at[-1] - clicked_at[0], 5.0)
+                self.assertEqual(waits.count(5.0), 1)
+                self.session.click.assert_called_once()
+
+    def test_stopping_during_navigation_or_battle_delay_does_not_capture_or_click_again(self):
+        original_sleep = self.runner.sleep
+
+        def sleep(seconds):
+            if self.session.click.called:
+                raise DailyStopped()
+            original_sleep(seconds)
+
+        self.runner.sleep = sleep
+        for kind, expected_reads in (("monster", 2), ("illusion", 2), ("events", 2), ("world", 3)):
+            with self.subTest(kind=kind):
+                self.session.click.reset_mock()
+                self.runner.read = MagicMock(side_effect=lambda: events_screen() if kind == "events" else screen(kind))
+                self.assertEqual(self.runner.run()["reason"], "stopped")
+                self.assertEqual(self.runner.read.call_count, expected_reads)
+                self.session.click.assert_called_once()
+
     def test_illusion_changed_npc_during_pause_prevents_battle_click(self):
         self.feed("monster")
-        with self.assertRaisesRegex(QuizError, "对话在等待期间变化"):
+        with patch("ring_tasks.random.uniform", return_value=.4), \
+                patch.object(self.runner, "sleep", wraps=self.runner.sleep) as wait, \
+                self.assertRaisesRegex(QuizError, "对话在等待期间变化"):
             self.runner.start_monster_battle(screen("illusion"))
+        wait.assert_called_once_with(.4)
         self.session.click.assert_not_called()
 
     def test_illusion_open_dialog_is_not_clicked_twice(self):
@@ -293,6 +336,24 @@ class RingRunnerTests(unittest.TestCase):
                 clicks = [call.args for call in self.session.click.call_args_list]
                 activity.assert_not_called()
                 assert_clicks_in_boxes(self, clicks, (695, 82, 30, 18), (680, 246, 145, 18))
+
+    def test_tracker_navigation_waits_after_tab_and_task_but_keeps_later_probe_interval(self):
+        clicked_at, captured_at = [], []
+        self.session.click.side_effect = lambda *_: clicked_at.append(self.now)
+
+        def read():
+            captured_at.append(self.now)
+            if len(captured_at) <= 2:
+                return events_screen()
+            return screen("world" if len(captured_at) <= 5 else "battle")
+
+        self.runner.read = read
+        self.runner.should_stop = lambda: len(captured_at) >= 7
+        self.assertEqual(self.runner.run()["reason"], "stopped")
+        self.assertEqual(len(clicked_at), 2)
+        self.assertAlmostEqual(captured_at[2] - clicked_at[0], 1)
+        self.assertAlmostEqual(captured_at[5] - clicked_at[1], 1.0)
+        self.assertAlmostEqual(captured_at[6] - captured_at[5], self.runner.options.probe_seconds)
 
     def test_daily_tab_switch_rechecks_page_and_waits_for_selection_once(self):
         self.runner.on_quiz_retry = MagicMock()
@@ -651,6 +712,40 @@ class RingRunnerTests(unittest.TestCase):
         self.runner.open_ring(screen("weekly"))
         assert_clicks_in_boxes(self, [call.args for call in self.session.click.call_args_list], (421, 316, 42, 20))
         self.session.swipe.assert_not_called()
+
+    def test_return_from_sweep_waits_one_second_before_checking_activity(self):
+        initial = screen("weekly_top")
+        sweep = DailyView(initial.frame, [*initial.blocks, TextBlock("金扫帚", .99, (265, 360, 60, 20)),
+                                          TextBlock("返回", .99, (712, 442, 30, 20))])
+        clicked_at, captured_at = [], []
+        self.session.click.side_effect = lambda *_: clicked_at.append(self.now)
+        scenes = iter(("weekly", "weekly", "world"))
+
+        def read():
+            captured_at.append(self.now)
+            return screen(next(scenes))
+
+        self.runner.read = read
+        self.runner.open_ring(sweep)
+        self.assertAlmostEqual(captured_at[0] - clicked_at[0], 1)
+        self.assertEqual(self.session.click.call_count, 2)
+
+    def test_activity_tab_scroll_and_card_wait_before_their_first_capture(self):
+        events = []
+        scenes = iter(("weekly_top", "weekly_top", "weekly", "weekly", "world"))
+
+        def read():
+            events.append(("read", self.now))
+            return screen(next(scenes))
+
+        self.session.click.side_effect = lambda *_: events.append(("click", self.now))
+        self.session.swipe.side_effect = lambda *_: events.append(("swipe", self.now))
+        self.runner.read = read
+        self.runner.open_ring(screen())
+        self.assertEqual([event[0] for event in events],
+                         ["click", "read", "click", "read", "swipe", "read", "read", "click", "read"])
+        delays = [events[end][1] - events[start][1] for start, end in ((0, 1), (2, 3), (4, 5), (7, 8))]
+        self.assertEqual([round(delay, 3) for delay in delays], [1.0] * 4)
 
     def test_world_opens_activity_then_weekly_then_ring(self):
         self.feed("weekly_top", "weekly", "weekly", "world")

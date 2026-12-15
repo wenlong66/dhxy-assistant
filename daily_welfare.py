@@ -7,7 +7,7 @@ from functools import lru_cache
 import numpy as np
 from PIL import Image
 
-from daily_tasks import Card, TABLE, compact
+from daily_tasks import MAIN_PAGE_WAIT_SECONDS, SUBPAGE_WAIT_SECONDS, Card, TABLE, compact
 from local_vision import color_fraction, scaled_roi, template_matches
 from maa_adapter import ROOT
 from pet_battle import activity_entry, broom_return
@@ -181,14 +181,12 @@ def welfare_card(view, title):
     if welfare_done(view, roi):
         return Card(NAME, None, 1, "", None)
     count = re.search(r"日次数[:：]?([01])/1(?!\d)", view.text(roi))
-    if count is None:
-        raise QuizError(f"{title}日次数未读清，不能用每日福利总次数代替。")
-    if count[1] == "1":
+    if count is not None and count[1] == "1":
         return Card(NAME, 1, 1, "", None)
     buttons = [b.box for b in view.inside(roi) if compact(b.text) in ("前往", "前注")]
     if len(buttons) != 1:
         raise QuizError(f"{title}前往按钮无法唯一确认，未点击。")
-    return Card(NAME, 0, 1, "前往", buttons[0])
+    return Card(NAME, 0 if count is not None else None, 1, "前往", buttons[0])
 
 
 def donation_card(view):
@@ -449,6 +447,7 @@ class DailyWelfare:
 
             r.emit(f"识别到{WELFARE_PAGE_TASKS[page]}窗口，仅关闭后继续当前导航，不额外执行或消耗资源。")
             self.tap(view, locate)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             view = r.until(lambda current: welfare_page(current) != page,
                            "福利窗口尚未关闭，未重复点击。", 10)
 
@@ -457,10 +456,12 @@ class DailyWelfare:
         view = r.dismiss_task_window(view)
         if view.sweep_panel:
             self.tap(view, broom_return)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             view = r.until(lambda v: v.activity_panel and not v.sweep_panel,
                            "每日福利普通活动页未打开，未重复点击。", 10)
         elif not view.activity_panel:
             self.tap(view, activity_entry)
+            r.sleep(MAIN_PAGE_WAIT_SECONDS)
             view = r.until(lambda v: v.activity_panel and not v.sweep_panel,
                            "每日福利普通活动页未打开，未重复点击。", 10)
         if welfare_page_confirmed(view) or daily_tab_selected(view):
@@ -473,6 +474,7 @@ class DailyWelfare:
                 return view
         r.emit("已确认顶部日常未选中，先切换页签再查找每日福利。")
         self.tap(view, daily_tab_target)
+        r.sleep(SUBPAGE_WAIT_SECONDS)
         return r.until(lambda v: welfare_page_confirmed(v) or daily_tab_selected(v),
                        "顶部日常或福利列表未确认，已暂停，未重复点击。", 10)
 
@@ -481,6 +483,7 @@ class DailyWelfare:
         view = self.open_activity(r.read() if view is None else view)
         if not welfare_expanded(view):
             self.tap(view, expand_target)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             view = r.until(welfare_expanded, "每日福利尚未展开，未重复点击。", 10)
         return view
 
@@ -492,7 +495,7 @@ class DailyWelfare:
         r = self.runner
         deadline = time.monotonic() + CARD_STABLE_TIMEOUT_SECONDS
         size = (view.width, view.height)
-        previous_state = state = (card.name, card.current, card.total, card.action)
+        previous_state = state = (card.name, card.done, card.total, card.action)
         while time.monotonic() < deadline:
             r.sleep(min(r.options.poll_seconds, max(0, deadline - time.monotonic())))
             r.check_stop()
@@ -504,7 +507,7 @@ class DailyWelfare:
             fresh = read_card(current)
             r.check_stop()
             previous_state = state
-            state = (fresh.name, fresh.current, fresh.total, fresh.action)
+            state = (fresh.name, fresh.done, fresh.total, fresh.action)
             if state == previous_state:
                 return current, fresh
         raise QuizError(f"每日福利卡片在{CARD_STABLE_TIMEOUT_SECONDS}秒内状态未稳定，已暂停，未点击。"
@@ -564,21 +567,24 @@ class DailyWelfare:
 
             def go(v):
                 current = donation_card(v)
-                if current.done or current.current != card.current:
-                    raise QuizError("街坊捐献次数在等待期间变化，未前往。")
+                if current.done:
+                    raise QuizError("街坊捐献在等待期间已完成，未重复前往。")
                 return current.button
 
             r.emit("执行当前可见的街坊捐献，忽略暴击养成。")
             self.tap(view, go)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             view = r.until(overview_visible, "街坊捐献页面未打开，未重复前往。", 15)
         if overview_visible(view):
             self.tap(view, plus_target)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             view = r.until(selection_visible, "中档道具选择页未打开，未重复点击加号。", 10)
         if not selection_ready(view):
             self.tap(view, first_item_target)
             view = r.until(selection_ready, "第一个道具未确认选绿，未点击捐献。", 10)
         self.tap(view, donate_target)
         r.emit("已点击捐献一次，等待自动返回每日福利列表，不重复捐献或手动关闭。")
+        r.sleep(SUBPAGE_WAIT_SECONDS)
         r.until(welfare_page_confirmed, "捐献后尚未自动返回每日福利列表，已暂停，未重复捐献。",
                 DONATION_RETURN_TIMEOUT_SECONDS)
         r.emit("街坊捐献后已自动返回福利列表，继续当前可见的下一项，不回查捐献状态。")
@@ -597,11 +603,12 @@ class DailyWelfare:
 
             def go(v):
                 current = draw_card(v)
-                if current.done or current.current != card.current:
-                    raise QuizError("每日抽卡次数在等待期间变化，未前往。")
+                if current.done:
+                    raise QuizError("每日抽卡在等待期间已完成，未重复前往。")
                 return current.button
 
             self.tap(view, go)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             r.until(draw_visible, "每日抽卡页面未打开，未重复前往。", 15)
         r.emit("每日抽卡等待8秒翻面，然后随机翻开一张。")
         r.sleep(CARD_FLIP_WAIT_SECONDS)
@@ -609,10 +616,11 @@ class DailyWelfare:
         box = random.choice(DRAW_CARDS)
         self.tap(view, lambda v: draw_target(v, box))
         r.emit("已随机翻开一张卡片，不重复点击。")
-        r.sleep(.5)
+        r.sleep(SUBPAGE_WAIT_SECONDS)
         view = r.read()
         if draw_visible(view):
             self.tap(view, draw_close_target)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             r.until(lambda v: not draw_visible(v), "每日抽卡窗口未关闭，未重复点击。", 10)
         r.emit("每日抽卡本轮已执行，继续下一项，不回查日次数或重复翻牌。")
         return True
@@ -628,9 +636,11 @@ class DailyWelfare:
                 r.emit("坐骑福利已显示完成对勾，跳过，不重复洗炼。")
                 return False
             self.tap(view, lambda v: mount_card(v).button)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             view = r.until(mount_visible, "坐骑福利页面未打开，未重复前往。", 15)
         if mount_visible(view):
             self.tap(view, last_mount_target)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             view = r.until(wash_visible, "选择末项坐骑后未打开普通洗炼页，未重复点击。", 10)
         performed = False
         if not wash_paid(view):
@@ -641,9 +651,11 @@ class DailyWelfare:
         else:
             r.emit("洗炼按钮已显示消耗，本次不洗炼，只关闭窗口。")
         self.tap(view, wash_close_target)
+        r.sleep(SUBPAGE_WAIT_SECONDS)
         view = r.until(lambda v: not wash_visible(v), "洗炼窗口尚未关闭，未重复点击。", 10)
         if mount_visible(view):
             self.tap(view, mount_close_target)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             r.until(lambda v: not mount_visible(v), "坐骑福利窗口尚未关闭，未重复点击。", 10)
         r.emit("坐骑福利已结束：未进行付费洗炼，未替换天资。")
         return performed
@@ -667,9 +679,11 @@ class DailyWelfare:
                 return fresh.button
 
             self.tap(view, go)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             view = r.until(home_npc_visible, "前往家园后未确认NPC年，未重复前往。", 45)
         if needs_npc:
             self.tap(view, home_npc_target)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             view = r.until(home_visible, "NPC选择后未打开家园灵修页，未重复点击。", 15)
         if not home_selected(view):
             self.tap(view, second_pet_target)
@@ -682,6 +696,7 @@ class DailyWelfare:
             view = r.read()
         is_training = home_training(view)
         self.tap(view, home_close_target)
+        r.sleep(SUBPAGE_WAIT_SECONDS)
         r.until(lambda v: not home_visible(v), "家园灵修窗口尚未关闭，未重复点击。", 10)
         r.emit("玄武已显示训练中，已关闭窗口，不停止游戏内训练。" if is_training else
                "已按要求在开始后等待5秒并关闭；未确认训练中文字，请手动核对，不重复启动。")
@@ -705,12 +720,14 @@ class DailyWelfare:
                 return fresh.button
 
             self.tap(view, go)
+            r.sleep(SUBPAGE_WAIT_SECONDS)
             view = r.until(parenting_visible, "养育奖励页面未打开，未重复查看。", 15)
         performed = not parenting_claimed(view)
         if performed:
             self.tap(view, parenting_claim_target)
             view = r.until(parenting_claimed, "亲子礼包尚未确认已领取，已暂停，不重复点击。", 10)
         self.tap(view, parenting_close_target)
+        r.sleep(SUBPAGE_WAIT_SECONDS)
         r.until(lambda v: not parenting_visible(v), "养育奖励窗口尚未关闭，未重复点击。", 10)
         r.emit("亲子礼包已确认已领取，已关闭养育奖励；未操作培养或每周奖励。")
         return performed

@@ -6,7 +6,7 @@ import re
 
 import numpy as np
 
-from daily_tasks import compact
+from daily_tasks import SUBPAGE_WAIT_SECONDS, compact
 from quiz_core import QuizError
 from quiz_vision import INPUT_PAUSE_SECONDS
 
@@ -180,7 +180,10 @@ class PuzzleSolver:
                 self.runner.sleep(random.uniform(*SWAP_SETTLE_SECONDS))
                 self.runner.check_stop()
                 view = self.runner.read()
+        if plan:
+            self.runner.sleep(SUBPAGE_WAIT_SECONDS)
         view = self.runner.until(lambda v: not puzzle_visible(v),
-                                 "拼图计划已执行完毕，但页面仍在倒计时，已暂停，未追加点击或试错。", 5)
+                                 "拼图计划已执行完毕，但页面仍在倒计时，已暂停，未追加点击或试错。",
+                                 5 - SUBPAGE_WAIT_SECONDS if plan else 5)
         self.runner.emit("拼图界面已退出，交回活动流程继续检查。")
         return view

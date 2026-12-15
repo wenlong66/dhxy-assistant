@@ -123,6 +123,20 @@ class RingClaimTests(unittest.TestCase):
             self.runner.open_ring(current)
         self.session.click.assert_not_called()
 
+    def test_claim_waits_one_second_before_checking_new_tracking(self):
+        clicked_at, captured_at = [], []
+        self.session.click.side_effect = lambda *_: clicked_at.append(self.now)
+        frames = iter((npc(), screen(count=1)))
+
+        def read():
+            captured_at.append(self.now)
+            return next(frames)
+
+        self.runner.read = read
+        self.runner.claim_ring(npc())
+        self.assertAlmostEqual(captured_at[1] - clicked_at[0], 1)
+        self.session.click.assert_called_once()
+
     def test_claim_input_pauses_and_randomizes_inside_both_targets(self):
         points, pauses = [], []
         def sleep(seconds):
@@ -136,8 +150,9 @@ class RingClaimTests(unittest.TestCase):
             clicks = [c.args for c in self.session.click.call_args_list]
             assert_clicks_in_boxes(self, clicks, GO, CLAIM)
             points.append(tuple(clicks))
-        self.assertEqual(len(pauses), 16)
-        self.assertTrue(all(.3 <= seconds <= 1 for seconds in pauses))
-        self.assertGreater(len(set(pauses)), 1)
+        self.assertEqual(len(pauses), 32)
+        self.assertEqual(pauses[1::2], [1] * 16)
+        self.assertTrue(all(.3 <= seconds <= 1 for seconds in pauses[::2]))
+        self.assertGreater(len(set(pauses[::2])), 1)
         self.assertGreater(len({pair[0] for pair in points}), 1)
         self.assertGreater(len({pair[1] for pair in points}), 1)

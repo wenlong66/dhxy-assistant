@@ -95,6 +95,22 @@ class RingSkillBookTests(unittest.TestCase):
                 assert_clicks_in_boxes(self, points, fresh.find("200环任务链", (545, 280, 245, 50)), SUBMIT)
                 self.session.swipe.assert_not_called()
 
+    def test_dialog_and_handover_wait_one_second_before_first_post_click_capture(self):
+        clicked_at, captured_at = [], []
+        self.session.click.side_effect = lambda *_: clicked_at.append(self.now)
+        scenes = iter(("npc", "popup", "popup", "world"))
+
+        def read():
+            captured_at.append(self.now)
+            kind = next(scenes)
+            return screen(count=200) if kind == "world" else book_view(kind)
+
+        self.runner.read = read
+        self.runner.hand_in_skill_book(book_view())
+        self.assertEqual(len(clicked_at), 2)
+        self.assertAlmostEqual(captured_at[1] - clicked_at[0], 1)
+        self.assertAlmostEqual(captured_at[3] - clicked_at[1], 1)
+
     def test_starting_at_handin_only_submits_once(self):
         self.feed(book_view("popup"), book_view("popup"), screen(count=200))
         self.assertEqual(self.runner.run()["reason"], "completed")
@@ -258,7 +274,7 @@ class RingSkillBookTests(unittest.TestCase):
                 with patch("ring_tasks.random.uniform", return_value=delay) as pause:
                     self.runner.hand_in_skill_book(book_view("popup"))
                 pause.assert_called_once_with(.3, 1.)
-                self.assertAlmostEqual(self.now - started, delay)
+                self.assertAlmostEqual(self.now - started, delay + 1)
                 self.assertEqual(self.runner.read.call_count, 2)
                 self.session.click.assert_called_once()
 
