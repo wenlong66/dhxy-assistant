@@ -487,13 +487,13 @@ class DeviceBackend:
         finally:
             session.execute = False
 
-    def auto_wuyao(self, *, should_stop, on_result=None) -> dict:
+    def auto_wuyao(self, *, should_stop, on_result=None, preempt=False) -> dict:
         session, cfg = self._need_session()
         runner = WuyaoRunner(session, cfg["runtime_dir"], should_stop, on_result)
         runner.folder = cfg["runtime_dir"] / "wuyao"
         session.execute = True
         try:
-            return runner.run()
+            return runner.run(preempt=preempt)
         finally:
             session.execute = False
 

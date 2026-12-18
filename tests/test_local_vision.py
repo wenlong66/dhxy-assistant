@@ -265,7 +265,7 @@ class LocalDailyTests(unittest.TestCase):
     def test_all_four_daily_tasks_probe_every_ten_seconds(self):
         finished = view("finished")
         for name, seconds, interval in (("帮派任务", 480, 10), ("师门任务", 540, 10),
-                                        ("五环任务", 180, 10), ("宝图任务", 300, 10)):
+                                        ("五环任务", 180, 10), ("宝图任务", 360, 10)):
             with self.subTest(task=name), patch.dict(os.environ, {}, clear=True):
                 clock = Clock()
                 captured_at = Mock()

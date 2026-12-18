@@ -8,7 +8,7 @@ from PIL import Image
 from daily_tasks import BATTLE_ENTRY_WAIT_SECONDS, SUBPAGE_WAIT_SECONDS, compact
 from local_vision import dialogue_panel, template_matches
 from maa_adapter import ROOT
-from mingyuan_loot import page_number, select_loot
+from mingyuan_loot import loot_progress, page_number, select_loot
 from pet_battle import AUTO_BUTTON, AUTO_SEARCH_RADIUS, combat_visible, locate_button
 from quiz_core import QuizError
 from ring_tasks import DAILY_TAB, daily_tracker_selected
@@ -208,15 +208,16 @@ def fight(runner, view, number):
 
 
 def collect_rewards(runner, view, number):
-    first = page_number(view)
-    if not first:
+    progress = loot_progress(view)
+    if not progress:
         raise QuizError('未确认当前战利品页。')
-    for page in range(first, 7):
+    first, total = progress
+    for page in range(first, total + 1):
         select_loot(runner, view, page)
-        if page < 6:
+        if page < total:
             # The counter advances before the new cards finish appearing.
-            runner.sleep(1)
-            view = runner.until(lambda v: page_number(v) == page+1, '战利品页码未按序前进，不补点。', 10)
+            runner.sleep(SUBPAGE_WAIT_SECONDS)
+            view = runner.until(lambda v: loot_progress(v) == (page+1, total), '战利品页码未按序前进，不补点。', 10)
         else:
             runner.sleep(SUBPAGE_WAIT_SECONDS)
     view = runner.until(lambda v: on_island(v, number), '未确认返回当前岛屿，不重复选择。', 15)

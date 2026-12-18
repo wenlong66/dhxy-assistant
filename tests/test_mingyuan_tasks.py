@@ -120,7 +120,7 @@ class MingyuanWaitTests(unittest.TestCase):
             captured.append(self.clock.now)
             return next(frames)
         with patch.object(self.runner, "read", side_effect=read), \
-                patch("mingyuan_tasks.page_number", side_effect=lambda v: v.page), \
+                patch("mingyuan_tasks.loot_progress", side_effect=lambda v: (v.page, 6)), \
                 patch("mingyuan_tasks.select_loot", side_effect=lambda r, v, p: chosen.append((p, self.clock.now))), \
                 patch("mingyuan_tasks.on_island", side_effect=lambda v, n: v is island), \
                 patch("mingyuan_tasks.open_tracker", return_value=island), \
@@ -130,10 +130,24 @@ class MingyuanWaitTests(unittest.TestCase):
         for index, expected in enumerate((1, 1, 1, 1, 1, 1)):
             self.assertAlmostEqual(captured[index] - chosen[index][1], expected, delta=.01)
 
+    def test_boss_resumes_after_soul_then_selects_all_six_remaining_rewards_once(self):
+        pages = [Mock(page=page) for page in range(2, 8)]
+        island = Mock()
+        frames = iter((*pages[1:], island))
+        with patch.object(self.runner, 'read', side_effect=lambda: next(frames)), \
+                patch('mingyuan_tasks.loot_progress', side_effect=lambda v: (v.page, 7)), \
+                patch('mingyuan_tasks.select_loot') as select, \
+                patch('mingyuan_tasks.on_island', side_effect=lambda v, n: v is island), \
+                patch('mingyuan_tasks.open_tracker', return_value=island), \
+                patch('mingyuan_tasks.completed_target'):
+            self.assertIs(collect_rewards(self.runner, pages[0], 6), island)
+        self.assertEqual([call.args[2] for call in select.call_args_list], list(range(2, 8)))
+        self.assertAlmostEqual(self.clock.now, 6, delta=.01)
+
     def test_stop_after_final_reward_selection_does_not_inspect_return_or_repeat(self):
         reward = Mock()
         self.runner.should_stop = lambda: self.clock.now >= .2
-        with patch("mingyuan_tasks.page_number", return_value=6), \
+        with patch("mingyuan_tasks.loot_progress", return_value=(6, 6)), \
                 patch("mingyuan_tasks.select_loot") as select, \
                 patch.object(self.runner, "read") as read:
             with self.assertRaises(DailyStopped):

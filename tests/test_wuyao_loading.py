@@ -66,7 +66,7 @@ class WuyaoLoadingTests(unittest.TestCase):
         combat = [t for scene, t in session.captures if scene == "combat"]
         self.assertTrue(any(abs(b - a - 1) < .01 for a, b in zip(combat, combat[1:])))
         auto = [t for scene, t in session.captures if scene == "skill_missing"]
-        self.assertTrue(any(abs(b - a - 30) < .01 for a, b in zip(auto, auto[1:])))
+        self.assertTrue(any(abs(b - a - 10) < .01 for a, b in zip(auto, auto[1:])))
 
     def test_no_control_recognition_before_five_seconds_and_one_second_polls(self):
         captured, inspected = [], []

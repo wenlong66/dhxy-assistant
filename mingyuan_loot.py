@@ -16,18 +16,26 @@ PRIORITIES = {
 }
 
 
+def loot_progress(view):
+    match = re.fullmatch(r'选择战利品\(([1-7])/([67])\)', view.text(TITLE))
+    if match and int(match[1]) <= int(match[2]):
+        return int(match[1]), int(match[2])
+    return None
+
+
 def page_number(view):
-    match = re.fullmatch(r'选择战利品\(([1-6])/6\)', view.text(TITLE))
-    return int(match[1]) if match else None
+    progress = loot_progress(view)
+    return progress[0] if progress else None
 
 
 def relic(view, left):
     view.inside((left, 217, 154, 123))
     name = view.text((left, 217, 154, 22))
-    if not name or view.text((left, 239, 154, 24)) != '把玩遗物':
-        raise QuizError('未确认普通战斗的把玩遗物，未选择。')
+    quality = view.text((left, 239, 154, 24))
+    if not name or quality not in ('把玩遗物', '无价遗物'):
+        raise QuizError('未确认已校准的把玩或无价遗物，未选择。')
     stats = []
-    for top in (270, 289):
+    for top in ((270, 289, 308) if quality == '无价遗物' else (270, 289)):
         stat = view.text((left, top, 84, 19))
         value = view.text((left + 84, top, 70, 19))
         if not stat or not value:
@@ -52,9 +60,12 @@ def pet(view, left):
 
 
 def choose(view, number):
-    if dialogue_panel(view.frame) or page_number(view) != number:
+    progress = loot_progress(view)
+    if dialogue_panel(view.frame) or not progress or progress[0] != number:
         raise QuizError('冥渊战利品页码变化，未选择。')
-    if number == 6:
+    if progress == (1, 7):
+        raise QuizError('首领魂器须按已确认的独立策略选择，不作为普通遗物。')
+    if number == progress[1]:
         if '召唤兽可合成' not in view.text((276, 425, 292, 38)):
             raise QuizError('未确认召唤兽选择页。')
         cards = tuple(pet(view, left) for left in COLUMNS)
@@ -90,16 +101,17 @@ def choice_button(view, index):
 
 def select_loot(runner, view, number):
     role, cards, index = choose(view, number)
+    progress = loot_progress(view)
     regions = tuple(scaled_roi((x, 159, 154, 177), view.width, view.height) for x in COLUMNS)
 
     def locate(current):
         if current is not view:
-            if choose(current, number) != (role, cards, index):
+            if loot_progress(current) != progress or choose(current, number) != (role, cards, index):
                 raise QuizError('战利品或受益人已变化，未选择。')
             for x, y, w, h in regions:
                 if not template_matches(current.frame, view.frame[y:y+h, x:x+w], (x, y, w, h)):
                     raise QuizError('战利品卡片画面已变化，未选择。')
         return choice_button(current, index)
 
-    runner.emit(f'冥渊战利品 {number}/6：{role}，选择第 {index+1} 张 {cards[index]}。')
+    runner.emit(f'冥渊战利品 {number}/{progress[1]}：{role}，选择第 {index+1} 张 {cards[index]}。')
     runner.tap(view, locate(view), locate=locate)

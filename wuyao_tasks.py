@@ -27,7 +27,7 @@ MATCH_POLL_SECONDS = 5
 BATTLE_LOAD_SECONDS = BATTLE_ENTRY_WAIT_SECONDS
 AUTO_READY_POLL_SECONDS = 1
 AUTO_READY_TIMEOUT_SECONDS = 15
-BATTLE_POLL_SECONDS = 30
+BATTLE_POLL_SECONDS = 10
 MATCH_TIMEOUT_SECONDS = 120
 BATTLE_TIMEOUT_SECONDS = 600
 TRACKER = (677, 104, 151, 326)
@@ -36,6 +36,7 @@ SKILL_BUTTON = (526, 291, 16, 17)
 SKILL_CHOICE = (515, 216, 32, 30)
 VICTORY_TITLE = (389, 82, 68, 50)
 RESULT_TARGET = (365, 320, 110, 100)
+RESULT_CLOSE_ATTEMPTS = 2
 
 
 def window_key(now):
@@ -84,19 +85,23 @@ def world_visible(view):
             and "活动" in view.text((755, 78, 65, 28)))
 
 
-def require_idle_world(view):
-    if (not world_visible(view) or view.tracking() or combat_visible(view) or npc_visible(view)
+def require_idle_world(view, *, preempt=False):
+    if preempt:
+        from wuyao_navigation import blocking_popup
+        if blocking_popup(view):
+            raise QuizError("当前仍有任务弹窗，未点击弹窗后方的武耀台入口。")
+    if (not world_visible(view) or (not preempt and view.tracking()) or combat_visible(view) or npc_visible(view)
             or lobby_visible(view) or matching_visible(view) or result_visible(view)):
         raise QuizError("未确认空闲主界面右侧日常，未前往武耀台。")
 
 
-def tracker_target(view):
-    require_idle_world(view)
+def tracker_target(view, *, preempt=False):
+    require_idle_world(view, preempt=preempt)
     if daily_tracker_selected(view) is not True:
         raise QuizError("未确认右侧日常页签已选中，不能判断武耀台任务是否存在。")
     tracked = view.inside(TRACKER)
-    if any(re.fullmatch(re.escape(prefix) + r"[^()/]{0,35}\(([1-9]\d*)/([1-9]\d*)\)", compact(b.text))
-           for b in tracked for prefix in ("帮派", "师门", "五环", "宝图", "200环")):
+    if not preempt and any(re.fullmatch(re.escape(prefix) + r"[^()/]{0,35}\(([1-9]\d*)/([1-9]\d*)\)", compact(b.text))
+                           for b in tracked for prefix in ("帮派", "师门", "五环", "宝图", "200环")):
         raise QuizError("右侧另有任务正在执行，未前往武耀台。")
     titles = [b for b in tracked if compact(b.text) in TRACKER_NAMES]
     if not titles:
@@ -107,8 +112,8 @@ def tracker_target(view):
     return titles[0].box
 
 
-def require_tracker(view):
-    box = tracker_target(view)
+def require_tracker(view, *, preempt=False):
+    box = tracker_target(view, preempt=preempt)
     if box is None:
         raise QuizError("等待期间右侧武耀台任务已消失，未点击。")
     return box
@@ -183,10 +188,12 @@ def result_target(view):
 
 
 class WuyaoRunner(DailyRunner):
+    preempt = False
+
     def select_daily_tracker(self, view):
         self.check_stop()
         self._check_tap_view(view)
-        require_idle_world(view)
+        require_idle_world(view, preempt=self.preempt)
         selected = daily_tracker_selected(view)
         if selected is None:
             raise QuizError("右侧日常／活动页签状态无法确认，未检查武耀台任务。")
@@ -198,7 +205,7 @@ class WuyaoRunner(DailyRunner):
         self._check_tap_view(current)
         if (current.width, current.height) != (view.width, view.height):
             raise QuizError("画面分辨率已变化，未切换日常页签。")
-        require_idle_world(current)
+        require_idle_world(current, preempt=self.preempt)
         selected = daily_tracker_selected(current)
         if selected is None:
             raise QuizError("右侧页签在等待期间无法确认，未点击。")
@@ -224,7 +231,7 @@ class WuyaoRunner(DailyRunner):
 
     def enter(self, view):
         view = self.select_daily_tracker(view)
-        self.tap_target(view, require_tracker)
+        self.tap_target(view, lambda v: require_tracker(v, preempt=self.preempt))
         self.sleep(MAIN_PAGE_WAIT_SECONDS)
         view = self.until(npc_visible, "前往武耀台后未确认真武道童，未重复前往。", 45)
         self.tap_target(view, npc_target)
@@ -276,6 +283,31 @@ class WuyaoRunner(DailyRunner):
         view = self.wait(lambda v: combat_visible(v) and not matching_visible(v),
                          "武耀台匹配超过2分钟，已暂停，未重复匹配。",
                          MATCH_TIMEOUT_SECONDS, MATCH_POLL_SECONDS)
+        return self.finish_round(view, expected)
+
+    def dismiss_result(self, view):
+        if not result_visible(view):
+            return view
+        size = (view.width, view.height)
+        self.emit("已确认武耀台本场结算，点击屏幕关闭奖励，未关闭时最多再点击一次。")
+        for attempt in range(RESULT_CLOSE_ATTEMPTS):
+            self.tap_target(view, result_target)
+            self.sleep(SUBPAGE_WAIT_SECONDS)
+            is_last = attempt + 1 == RESULT_CLOSE_ATTEMPTS
+            view = self.until(
+                lambda v: (not is_last and result_visible(v))
+                or (not result_visible(v) and (lobby_visible(v) or world_visible(v))),
+                "结算后未确认页面状态，未继续点击。" if not is_last
+                else "结算后重试一次仍未返回匹配页或主界面，已暂停，未继续点击。", 15)
+            self.check_stop()
+            self._check_tap_view(view)
+            if (view.width, view.height) != size:
+                raise QuizError("关闭结算期间画面分辨率已变化，未继续点击。")
+            if not result_visible(view):
+                return view
+            self.emit("新截图确认结算页仍未关闭，重新复核后再点击一次；总共最多两次。")
+
+    def finish_round(self, view, expected):
         view = self.wait_battle_controls(view)
         if combat_visible(view) and not auto_active(view):
             self.tap_target(view, auto_target)
@@ -283,38 +315,57 @@ class WuyaoRunner(DailyRunner):
         view = self.until(lambda v: auto_active(v) or result_visible(v) or lobby_visible(v),
                           "未确认自动战斗已开启，已暂停，未重复切换。", 10)
         if auto_active(view):
-            self.emit("已确认自动战斗开启，尝试额外技能；每30秒检查战斗结束。")
+            self.emit(f"已确认自动战斗开启，尝试额外技能；每{BATTLE_POLL_SECONDS}秒检查战斗结束。")
             self.try_skill(view)
             view = self.wait(lambda v: result_visible(v) or lobby_visible(v),
                              "武耀台战斗超过10分钟，未确认结束，已暂停。",
                              BATTLE_TIMEOUT_SECONDS, BATTLE_POLL_SECONDS)
-        if result_visible(view):
-            self.tap_target(view, result_target)
-            self.sleep(SUBPAGE_WAIT_SECONDS)
-            view = self.until(lambda v: lobby_visible(v) or world_visible(v),
-                              "结算后未返回匹配页或主界面，未重复点击。", 15)
-        if world_visible(view) and expected > 1:
+        view = self.dismiss_result(view)
+        if world_visible(view) and (expected is None or expected > 1):
             view = self.enter(view)
-        if lobby_visible(view) and remaining(view) != expected - 1:
-            raise QuizError("战斗后武耀台剩余次数未减少1，已暂停，不追加匹配。")
+        if lobby_visible(view):
+            count = remaining(view)
+            if expected is None and count == 3:
+                raise QuizError("续接战斗后剩余次数仍为3，无法确认本场已计次，已暂停，不追加匹配。")
+            if expected is not None and count != expected - 1:
+                raise QuizError("战斗后武耀台剩余次数未减少1，已暂停，不追加匹配。")
         return view
 
-    def run(self):
+    def run(self, *, preempt=False):
+        self.preempt = preempt
         try:
-            view = self.select_daily_tracker(self.start_view())
-            if tracker_target(view) is None:
-                message = "已确认右侧日常页签选中，未找到争锋武耀台，本次未前往。"
-                self.save(message)
-                self.emit(message)
-                return {"reason": "not_available", "message": message, "completed": 0}
-            view = self.enter(view)
+            view = self.start_view()
+            if preempt:
+                from wuyao_navigation import prepare_priority
+                view = prepare_priority(self, view)
+            view = self.dismiss_result(view)
+            resumed = 0
+            if matching_visible(view):
+                self.emit("已在武耀台匹配中，接续当前场，每5秒检查，不重新前往或重复匹配。")
+                view = self.wait(lambda v: combat_visible(v) and not matching_visible(v),
+                                 "武耀台匹配超过2分钟，已暂停，未重复匹配。",
+                                 MATCH_TIMEOUT_SECONDS, MATCH_POLL_SECONDS)
+                view = self.finish_round(view, expected=None)
+                resumed = 1
+            elif not lobby_visible(view):
+                view = self.select_daily_tracker(view)
+                if tracker_target(view, preempt=self.preempt) is None:
+                    message = "已确认右侧日常页签选中，未找到争锋武耀台，本次未前往。"
+                    self.save(message)
+                    self.emit(message)
+                    return {"reason": "not_available", "message": message, "completed": 0}
+                view = self.enter(view)
             count = remaining(view)
             for expected in range(count, 0, -1):
                 self.check_stop()
                 view = self.play_round(view, expected)
-            message = f"武耀台本次已完成 {count} 场，剩余场次已结束，不追加匹配。"
+            if preempt:
+                from wuyao_navigation import leave_priority
+                leave_priority(self, view)
+            completed = resumed + count
+            message = f"武耀台本次已完成 {completed} 场，剩余场次已结束，不追加匹配。"
             self.emit(message)
-            return {"reason": "completed", "completed": count, "message": message}
+            return {"reason": "completed", "completed": completed, "message": message}
         except DailyStopped:
             return {"reason": "stopped", "message": "武耀台已停止后续操作。"}
         except QuizError as exc:

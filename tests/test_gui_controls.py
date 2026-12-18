@@ -135,6 +135,56 @@ class GuiConnectionControlTests(unittest.TestCase):
         finally:
             self.worker.thread.is_alive.return_value = False
 
+    def test_idle_stop_has_no_effect_on_connection_preview_or_future_schedule(self):
+        window = self.window
+        window.connected = True
+        window._refresh_controls()
+        before = window.logs.toPlainText()
+        self.assertFalse(window.stop_btn.isEnabled())
+        window.stop_task()
+        self.worker.stop.assert_not_called()
+        self.worker.disconnect.assert_not_called()
+        self.assertFalse(window.was_stopped)
+        self.assertFalse(self.worker.cancelled.is_set())
+        self.assertTrue(self.worker.preview_enabled)
+        self.assertTrue(window.connected)
+        self.assertEqual(window.logs.toPlainText(), before)
+
+    def test_stopping_daily_does_not_disable_later_scheduled_task(self):
+        import gui_app
+        from datetime import datetime
+        window = self.window
+        window.connected = True
+        with patch.object(gui_app, "datetime") as clock:
+            clock.now.return_value = datetime(2026, 12, 2, 12, 21)
+            window.auto_wuyao.setChecked(True)
+            window.run_command("auto_daily")
+            window.stop_btn.click()
+            self.worker.stop.assert_called_once()
+            self.assertTrue(self.worker.cancelled.is_set())
+            self.assertFalse(window.was_stopped)
+            clock.now.return_value = datetime(2026, 12, 2, 12, 22)
+            window.check_wuyao_time()
+            self.worker.submit.assert_called_once_with("auto_daily")
+            self.worker.cancelled.clear()  # Worker clears only when the current task has exited.
+            window.on_event("done", ("auto_daily", {"reason": "stopped"}))
+            self.assertIn("当前日常任务已停止", window.logs.toPlainText())
+            window.check_wuyao_time()
+            self.assertEqual(self.worker.submit.call_count, 2)
+            self.assertEqual(self.worker.submit.call_args.args, ("auto_wuyao",))
+            self.assertTrue(window.auto_wuyao.isChecked())
+            self.worker.disconnect.assert_not_called()
+
+    def test_task_stop_log_is_distinct_from_disconnect_shutdown_log(self):
+        self.window.on_event("stop_requested", None)
+        message = self.window.logs.toPlainText().splitlines()[-1]
+        self.assertIn("已请求停止当前任务", message)
+        self.assertIn("后续任务仍可正常启动", message)
+        self.assertNotIn("终止设备进程", message)
+        self.window.stopping = True
+        self.window.on_event("stop_requested", None)
+        self.assertIn("最多等待5秒", self.window.logs.toPlainText().splitlines()[-1])
+
     def test_forced_disconnect_reports_recovery_and_allows_reconnection(self):
         self.window.connected = True
         self.window.current_busy = True
@@ -372,7 +422,7 @@ class GuiConnectionControlTests(unittest.TestCase):
             now = now + timedelta(seconds=1)
             clock.now.return_value = now
             window.check_wuyao_time()
-            self.worker.submit.assert_called_once_with("auto_wuyao")
+            self.worker.submit.assert_called_once_with("auto_wuyao", preempt=True)
             window.check_wuyao_time()
             self.assertEqual(self.worker.submit.call_count, 1)
             window.on_event("done", ("auto_wuyao", {"reason": "not_available", "message": "no task"}))
@@ -410,11 +460,15 @@ class GuiConnectionControlTests(unittest.TestCase):
                 self.worker.submit.assert_not_called()
                 setattr(owner, field, False)
             window.check_wuyao_time()
-            self.worker.submit.assert_called_once_with("auto_wuyao")
+            self.worker.submit.assert_called_once_with("auto_wuyao", preempt=True)
             window.stop_btn.click()
+            self.worker.cancelled.clear()
             window.on_event("done", ("auto_wuyao", {"reason": "stopped", "message": "stopped"}))
             window.check_wuyao_time()
             self.worker.submit.assert_called_once()
+            clock.now.return_value = datetime(2026, 12, 3, 18, 2)
+            window.check_wuyao_time()
+            self.assertEqual(self.worker.submit.call_count, 2)
 
     def test_wuyao_error_does_not_reenter_half_finished_task_and_submit_rejection_does_not_count(self):
         import gui_app

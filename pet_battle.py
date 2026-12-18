@@ -19,7 +19,7 @@ CARD_TITLE = "比斗-单人"
 TOTAL = 3
 MATCH_POLL_SECONDS = 5
 AUTO_RECHECK_SECONDS = 5
-BATTLE_POLL_SECONDS = 30
+BATTLE_POLL_SECONDS = 10
 MATCH_TIMEOUT_SECONDS = 120
 BATTLE_TIMEOUT_SECONDS = 600
 MAX_SCROLLS = 6
@@ -79,10 +79,11 @@ def battle_card(view):
     left, y = (250 if title[0] < 480 else 483), title[1]
     if y + 65 > 350:
         raise QuizError("比斗卡片被遮挡，未领取。")
-    count = re.fullmatch(r"日次数[:：]([0-3])/3", view.text((left + 53, y + 23, 113, 22)))
-    if count is None:
+    text = view.text((left + 53, y + 23, 113, 22))
+    counts = re.findall(r"(?<![\d/+-])\d+/\d+(?![\d/])", text)
+    if len(counts) != 1 or not re.fullmatch(r"[0-3]/3", counts[0]) or "活跃度" in text:
         raise QuizError("比斗日次数无法确认，未点击；不能用活跃度或15场上限代替。")
-    current = int(count[1])
+    current = int(counts[0][0])
     if current == TOTAL:
         return Card(NAME, current, TOTAL, "", None)
     buttons = [b.box for b in view.inside((left + 155, y + 23, 74, 45)) if compact(b.text) in ("前往", "前注")]
@@ -203,7 +204,14 @@ class PetBattle:
                     return self.stable_card(view)
                 if attempt < MAX_SCROLLS:
                     view = self.scroll(view, upward)
-        raise QuizError("滑动后仍未找到比斗-单人卡片，已暂停，请提供日常页截图。")
+        r.check_stop()
+        r._check_tap_view(view)
+        if not view.activity_panel or view.sweep_panel:
+            raise QuizError("查找比斗时普通日常页已变化，未判断完成。")
+        if CARD_TITLE in view.text(TABLE):
+            raise QuizError("比斗卡片仍被遮挡，未判断完成。")
+        r.emit("滑动后仍未找到比斗-单人卡片，按已完成处理，继续后续任务；日次数未知。")
+        return view, Card(NAME, None, TOTAL, "", None)
 
     def stable_card(self, view):
         r = self.runner
@@ -274,7 +282,7 @@ class PetBattle:
             raise QuizError("画面分辨率已变化，未点击自动战斗。")
         if combat_visible(view):
             self.enable_auto(view)
-        r.emit("每30秒检查本场胜负结算，不操作技能或重复切换自动。")
+        r.emit("每10秒检查本场胜负结算，不操作技能或重复切换自动。")
         view = self.wait(lambda v: result_visible(v) and not combat_visible(v),
                          "比斗战斗超过10分钟，未确认结算，已暂停。",
                          BATTLE_TIMEOUT_SECONDS, BATTLE_POLL_SECONDS)
@@ -308,4 +316,5 @@ class PetBattle:
         _, verified = self.inspect()
         if not verified.done:
             raise QuizError("已执行剩余比斗，但日次数未确认3/3，已暂停，不追加匹配。")
-        r.emit("召唤兽比斗已核对日次数3/3，匹配界面已关闭。")
+        if verified.current == TOTAL:
+            r.emit("召唤兽比斗已核对日次数3/3，匹配界面已关闭。")

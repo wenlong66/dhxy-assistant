@@ -58,13 +58,18 @@ class WindowsBuildTests(unittest.TestCase):
         self.assertTrue(all((build_windows.ROOT / path).is_file() for path in paths))
 
     def test_wuyao_calibration_is_in_portable_allowlist(self):
-        paths = {f"assets/wuyao/{name}.png" for name in ("active", "skill", "skill_choice", "victory")}
+        paths = {f"assets/wuyao/{name}.png" for name in ("active", "skill", "skill_choice", "victory", "close", "activity_close")}
         paths = paths | {"assets/pet_battle/auto.png"}
         self.assertTrue(paths <= set(build_windows.RELEASE_FILES))
         self.assertTrue(all((build_windows.ROOT / path).is_file() for path in paths))
 
     def test_activity_popup_calibration_is_in_portable_allowlist(self):
         paths = {"assets/activity_popup/header.png", "assets/activity_popup/close.png"}
+        self.assertTrue(paths <= set(build_windows.RELEASE_FILES))
+        self.assertTrue(all((build_windows.ROOT / path).is_file() for path in paths))
+
+    def test_game_lock_calibration_is_in_portable_allowlist(self):
+        paths = {"assets/game_lock/handle.png", "assets/game_lock/prompt.png"}
         self.assertTrue(paths <= set(build_windows.RELEASE_FILES))
         self.assertTrue(all((build_windows.ROOT / path).is_file() for path in paths))
 

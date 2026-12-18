@@ -227,8 +227,8 @@ class PetBattleTests(unittest.TestCase):
         self.assertEqual(self.session.current, 3)
         waits = [c.args[0] for c in sleep.call_args_list]
         self.assertIn(5, waits)
-        self.assertIn(30, waits)
-        self.assertFalse(any(10 <= delay <= 180 and delay != 30 for delay in waits))
+        self.assertIn(10, waits)
+        self.assertFalse(any(10 <= delay <= 180 and delay != 10 for delay in waits))
         close = self.session.clicks[-2]
         self.assertTrue(693 < close[2] < 728 and 39 < close[3] < 74)
 
@@ -346,7 +346,7 @@ class PetBattleTests(unittest.TestCase):
                 self.runner.session.click.assert_not_called()
 
     def test_stop_during_matching_or_battle_and_timeouts_never_send_more_input(self):
-        for interval in (5, 30):
+        for interval in (5, 10):
             with self.subTest(interval=interval):
                 self.runner.session.click = MagicMock()
                 self.runner.should_stop = lambda: self.clock.now >= start + .4
@@ -382,7 +382,8 @@ class PetBattleTests(unittest.TestCase):
                 self.assertTrue(lobby_visible(result))
                 self.assertEqual(self.runner.session.click.call_count, 3 if recovered else 2)
                 self.assertEqual(sum(call.args == (5,) for call in sleep.call_args_list), 2)
-                self.assertEqual(wait.call_args_list[-1].args[-1], 30)
+                self.assertEqual(wait.call_args_list[0].args[-2:], (120, 5))
+                self.assertEqual(wait.call_args_list[-1].args[-2:], (600, 10))
 
     def test_auto_disappears_during_click_pause_then_retry_never_uses_old_target(self):
         current = view("combat")
@@ -699,17 +700,80 @@ class PetBattleTests(unittest.TestCase):
         self.runner.session.swipe.assert_called_once_with(1200, 290, 1200, 640, 500)
         empty = DailyView(view("activity").frame, [b for b in view("activity").blocks if b.text != "比斗-单人"])
         self.runner.read = MagicMock(side_effect=lambda: DailyView(empty.frame, empty.blocks))
-        with patch.object(self.pet, "scroll", side_effect=lambda v, upward: v) as scroll:
-            with self.assertRaisesRegex(QuizError, "仍未找到"):
-                self.pet.inspect()
+        with patch.object(self.pet, "scroll", side_effect=lambda v, upward: v) as scroll, \
+                patch.object(self.runner, "emit") as emit:
+            _, card = self.pet.inspect()
         self.assertEqual(scroll.call_count, 12)
+        self.assertEqual(card, Card(NAME, None, 3, "", None))
+        self.assertTrue(card.done)
+        emit.assert_called_once_with("滑动后仍未找到比斗-单人卡片，按已完成处理，继续后续任务；日次数未知。")
+
+    def test_missing_pet_card_continues_scheduler_and_activity_rewards(self):
+        initial = view("activity")
+        for mixed in (False, True):
+            with self.subTest(mixed=mixed):
+                guild = Card("帮派任务", 20, 20, "", None)
+                def read():
+                    return DailyView(initial.frame, [b for b in initial.blocks if b.text != "比斗-单人"])
+                with patch.object(self.runner, "read", side_effect=read), \
+                        patch.object(self.runner, "open_list", side_effect=lambda: daily_view("finished")), \
+                        patch.object(DailyView, "cards", return_value=[guild]), \
+                        patch.object(PetBattle, "scroll", side_effect=lambda v, upward: read()) as scroll, \
+                        patch.object(PetBattle, "run") as run_pet, \
+                        patch.object(self.runner, "emit") as emit, \
+                        patch("activity_rewards.collect_rewards") as rewards:
+                    result = self.runner.run([NAME, "活跃度奖励", *([guild.name] if mixed else [])])
+                self.assertEqual(result["reason"], "completed")
+                self.assertEqual(result["pending"], [])
+                self.assertEqual(set(result["completed"]), {NAME, "活跃度奖励", *([guild.name] if mixed else [])})
+                self.assertEqual(scroll.call_count, 12)
+                run_pet.assert_not_called()
+                rewards.assert_called_once_with(self.runner, None)
+                self.assertTrue(any("按已完成处理" in call.args[0] for call in emit.call_args_list))
+        self.assertEqual(self.session.clicks, [])
+
+    def test_missing_pet_card_does_not_assume_completion_on_stop_stale_or_wrong_page(self):
+        initial = view("activity")
+        empty = DailyView(initial.frame, [b for b in initial.blocks if b.text != "比斗-单人"])
+        for problem in ("stop", "stale", "page", "partial"):
+            with self.subTest(problem=problem):
+                self.runner.should_stop = lambda: False
+                def scroll(current, upward):
+                    if problem == "stop":
+                        self.runner.should_stop = lambda: True
+                    fresh = view("world") if problem == "page" else DailyView(empty.frame, empty.blocks)
+                    if problem == "stale":
+                        fresh.captured_at -= 11
+                    elif problem == "partial":
+                        fresh = DailyView(initial.frame, [replace(b, box=(b.box[0], 300, b.box[2], b.box[3]))
+                                          if b.text == "比斗-单人" else b for b in initial.blocks])
+                    return fresh
+                with patch.object(self.runner, "read", return_value=empty), \
+                        patch.object(self.pet, "scroll", side_effect=scroll), \
+                        patch.object(self.runner, "emit") as emit:
+                    with self.assertRaises((QuizError, DailyStopped)):
+                        self.pet.inspect()
+                emit.assert_not_called()
+        self.assertEqual(self.session.clicks, [])
+
+    def test_final_missing_pet_card_does_not_claim_verified_three_rounds(self):
+        self.runner.until = MagicMock(side_effect=[view("npc"), view("lobby"), view("world")])
+        with patch.object(self.pet, "inspect", side_effect=[(view("activity", 2), battle_card(view("activity", 2))),
+                                                          (view("activity"), Card(NAME, None, 3, "", None))]), \
+                patch.object(self.pet, "tap"), patch.object(self.pet, "play_round", return_value=view("lobby")) as play, \
+                patch.object(self.runner, "emit") as emit:
+            self.pet.run()
+        play.assert_called_once()
+        self.assertFalse(any("已核对日次数3/3" in call.args[0] for call in emit.call_args_list))
 
     def test_unreadable_card_retry_is_bounded_without_click(self):
         initial = view("activity")
-        missing = DailyView(initial.frame, [b for b in initial.blocks if b.text != "日次数：0/3"])
-        self.runner.read = MagicMock(side_effect=lambda: DailyView(missing.frame, missing.blocks))
-        with self.assertRaisesRegex(QuizError, "15秒"):
-            self.pet.stable_card(missing)
+        for text in ("日次数：0/3", "前注"):
+            with self.subTest(missing=text):
+                missing = DailyView(initial.frame, [b for b in initial.blocks if b.text != text])
+                self.runner.read = MagicMock(side_effect=lambda: DailyView(missing.frame, missing.blocks))
+                with self.assertRaisesRegex(QuizError, "15秒"):
+                    self.pet.inspect()
         self.assertEqual(self.session.clicks, [])
 
     def test_backend_disables_permission_after_pet_failure(self):

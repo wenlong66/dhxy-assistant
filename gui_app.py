@@ -191,6 +191,9 @@ class MainWindow(QMainWindow):
         self.last_inspection_valid = False
         self.wuyao_schedule = WuyaoSchedule()
         self.wuyao_check_key = None
+        self.current_arguments = {}
+        self.wuyao_pending = False
+        self.wuyao_resume = None
         self._make_ui()
         self._load_settings()
         self.ui_settings = QSettings(str(ROOT / "data/gui.ini"), QSettings.Format.IniFormat)
@@ -337,7 +340,7 @@ class MainWindow(QMainWindow):
         self.wuyao_start_btn = make_button("开始耀武台", self.start_wuyao)
         self.wuyao_start_btn.setToolTip("只从右侧日常的争锋武耀台前往真武道童，选择我要以武会友；匹配、自动战斗，最多3场。技能尝试失败继续。")
         self.auto_wuyao = QCheckBox("自动判断耀武台")
-        self.auto_wuyao.setToolTip("本地时间12:22–13:00、18:02–19:00，空闲已连接时检查右侧日常，每时段最多2次、间隔1分钟；不会抢占当前任务。仅本次打开助手有效。")
+        self.auto_wuyao.setToolTip("本地时间12:22–13:00、18:02–19:00，武耀台优先于日常和200环：停止后续输入、等待退出后切换，正常结束再恢复原任务；只关闭已校准窗口，不强退战斗。每时段最多2次、间隔1分钟，仅本次打开助手有效。")
         self.auto_wuyao.toggled.connect(lambda checked: self.check_wuyao_time() if checked else None)
         wuyao_controls.addWidget(self.wuyao_start_btn)
         wuyao_controls.addWidget(self.auto_wuyao)
@@ -616,6 +619,8 @@ class MainWindow(QMainWindow):
             self.run_command("connect")
 
     def stop_device(self):
+        self.wuyao_pending = False
+        self.wuyao_resume = None
         self.stopping = True
         self.worker.disconnect()
         self.was_stopped = True
@@ -626,10 +631,13 @@ class MainWindow(QMainWindow):
     def stop_task(self):
         if not self.stop_btn.isEnabled():
             return
+        if self.wuyao_pending:
+            self.wuyao_schedule.record(datetime.now(), finished=True)
+        self.wuyao_pending = False
+        self.wuyao_resume = None
         self.worker.stop()
         if self.current_command == "auto_wuyao":
             self.wuyao_schedule.finish(self.wuyao_check_key)
-        self.was_stopped = True
         self.last_inspection_valid = False
         self.layout_confirmed.setChecked(False)
         self._refresh_controls()
@@ -765,16 +773,50 @@ class MainWindow(QMainWindow):
             self.wuyao_schedule.record(datetime.now(), finished=True)
 
     def check_wuyao_time(self):
-        if (not self.auto_wuyao.isChecked() or not self.connected or self.current_busy or self.worker.busy
-                or self.stopping or self.was_stopped or self.worker.stop_requested or self.worker.cancelled.is_set()):
+        if self.wuyao_pending:
+            self._start_pending_wuyao()
+            return
+        if (not self.auto_wuyao.isChecked() or not self.connected or self.stopping or self._closing
+                or self.was_stopped or self.worker.stop_requested or self.worker.cancelled.is_set()):
             return
         now = datetime.now()
         if not self.wuyao_schedule.due(now):
             return
-        self.run_command("auto_wuyao")
-        if self.current_command == "auto_wuyao":
+        if self.current_busy or self.worker.busy:
+            if self.current_command in ("auto_daily", "auto_ring"):
+                self.wuyao_resume = (self.current_command, dict(self.current_arguments))
+                self.wuyao_pending = True
+                self.log("武耀台已到时间，优先暂停当前日常／200环；等待当前调用退出后切换，不并行输入。")
+                self.worker.stop()
+                self._refresh_controls()
+            return
+        if self.run_command("auto_wuyao", preempt=True):
             self.wuyao_check_key = self.wuyao_schedule.record(now)
             self.log("已到武耀台开放时间（延后2分钟），检查右侧日常；每时段最多2次。")
+
+    def _start_pending_wuyao(self):
+        if (not self.wuyao_pending or not self.connected or self.current_busy or self.worker.busy
+                or self.stopping or self._closing or self.worker.stop_requested or self.worker.cancelled.is_set()):
+            return
+        now = datetime.now()
+        if not self.auto_wuyao.isChecked() or not self.wuyao_schedule.due(now):
+            self.wuyao_pending = False
+            self._resume_after_wuyao()
+            return
+        if self.run_command("auto_wuyao", preempt=True):
+            self.wuyao_pending = False
+            self.wuyao_check_key = self.wuyao_schedule.record(now)
+            self.log("当前任务已退出，优先执行武耀台；正常结束后重新核对并恢复原任务。")
+
+    def _resume_after_wuyao(self):
+        job = self.wuyao_resume
+        self.wuyao_resume = None
+        if job is None or not self.connected or self.stopping or self._closing or self.worker.stop_requested:
+            return
+        command, arguments = job
+        self.log("武耀台优先流程结束，按原设置恢复任务；从新截图核对进度，不复用旧点击位置。")
+        if not self.run_command(command, **arguments):
+            self.log("原任务未能重新提交，请手动继续。")
 
     def save_feedback(self):
         result = self.outcome_combo.currentData()
@@ -788,14 +830,16 @@ class MainWindow(QMainWindow):
     def run_command(self, command: str, **kwargs):
         if self.current_busy:
             self.log("已有任务运行中，请等待或停止。")
-            return
+            return False
         self.was_stopped = False
         if not self.worker.submit(command, **kwargs):
             self.log("设备工作线程忙碌，无法启动第二个操作。")
-            return
+            return False
         self.current_busy = True
         self.current_command = command
+        self.current_arguments = dict(kwargs)
         self._refresh_controls()
+        return True
 
     def _refresh_controls(self):
         busy = self._closing or self.current_busy or self.worker.busy or self.stopping or self.worker.stop_requested
@@ -805,7 +849,7 @@ class MainWindow(QMainWindow):
         self.disconnect_btn.setEnabled(self.connected or busy)
         self.stop_btn.setEnabled(
             busy and self.current_command in ("auto_answer", "auto_daily", "auto_ring", "auto_exam", "auto_wuyao")
-            and not self.stopping and not self.worker.cancelled.is_set())
+            and not self.stopping and (self.wuyao_pending or not self.worker.cancelled.is_set()))
         for btn in (self.preview_btn, self.execute_btn, self.auto_btn, self.inspect_btn, self.guard_btn,
                     self.screenshot_btn, self.daily_inspect_btn, self.daily_start_btn, self.ring_start_btn,
                     self.exam_start_btn, self.wuyao_start_btn):
@@ -873,9 +917,15 @@ class MainWindow(QMainWindow):
             self.log(f"预览暂停：{payload}")
             return
         if kind == "stop_requested":
-            self.log("已请求停止：之后不再提交点击；断开或关闭时最多等待5秒，超时将终止设备进程。")
+            if self.stopping or self._closing or self.worker.stop_requested:
+                self.log("已请求断开或关闭：停止后续输入，最多等待5秒，超时将终止设备进程。")
+            else:
+                self.log("已请求停止当前任务：本次任务不再提交输入；后续任务仍可正常启动。")
             return
         if kind == "disconnected":
+            self.wuyao_pending = False
+            self.wuyao_resume = None
+            self.current_arguments = {}
             self.connected = False
             self.stopping = False
             self.current_busy = False
@@ -896,19 +946,25 @@ class MainWindow(QMainWindow):
             return
         if kind == "error":
             command, message = payload
+            self.wuyao_resume = None
             if command == "auto_wuyao":
                 self.wuyao_schedule.finish(self.wuyao_check_key)
                 self.wuyao_check_key = None
             self.current_busy = False
             self.current_command = None
+            self.current_arguments = {}
             self.log(f"{command} 已暂停：{message}")
             self._refresh_controls()
+            self._start_pending_wuyao()
             return
         if kind != "done":
             return
         command, result = payload
+        if self.wuyao_pending and result.get("reason") != "stopped":
+            self.wuyao_resume = None
         self.current_busy = False
         self.current_command = None
+        self.current_arguments = {}
         if command == "devices":
             selected = self.device_combo.currentData()
             address = selected["address"] if isinstance(selected, dict) else self.addr_edit.text().strip()
@@ -961,16 +1017,16 @@ class MainWindow(QMainWindow):
             self.log(summary)
             self.log("日常诊断目录：" + result["diagnostics"])
         elif command == "auto_daily":
-            states = {"completed": "所选日常均已核对完成", "stopped": "已停止后续操作",
+            states = {"completed": "所选日常均已核对完成", "stopped": "当前日常任务已停止",
                       "needs_attention": "竞技场缺少可用金扫帚，仍有未完成项"}
             self._show_result(states[result["reason"]], result)
             self.log(states[result["reason"]])
         elif command == "auto_ring":
-            summary = "200环已停止后续操作。" if result["reason"] == "stopped" else result["message"]
+            summary = "当前200环已停止。" if result["reason"] == "stopped" else result["message"]
             self._show_result(summary, result)
             self.log(summary)
         elif command == "auto_exam":
-            summary = "科举乡试已停止后续操作。" if result["reason"] == "stopped" else result["message"]
+            summary = "当前科举乡试已停止。" if result["reason"] == "stopped" else result["message"]
             self._show_result(summary, result)
             self.log(summary)
         elif command == "auto_wuyao":
@@ -979,9 +1035,14 @@ class MainWindow(QMainWindow):
             self.wuyao_check_key = None
             self._show_result(result["message"], result)
             self.log(result["message"])
+            if result["reason"] in ("completed", "not_available"):
+                self._resume_after_wuyao()
+            else:
+                self.wuyao_resume = None
         elif command == "feedback":
             self.log(f"人工反馈已记录：{result['outcome']}；可刷新题库。")
         self._refresh_controls()
+        self._start_pending_wuyao()
 
     def show_frame(self, content: bytes):
         self.raw_preview = content
@@ -1031,6 +1092,8 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         if not self._closing:
+            self.wuyao_pending = False
+            self.wuyao_resume = None
             self._closing = True
             self.stopping = True
             self.was_stopped = True

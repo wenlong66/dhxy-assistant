@@ -762,7 +762,7 @@ class DailyRunnerTests(unittest.TestCase):
         checks = []
         def list_view():
             checks.append(self.clock.now)
-            current = view("after_arena" if self.clock.now < 300 else "finished")
+            current = view("after_arena" if self.clock.now < 360 else "finished")
             return current, current.cards()
         with patch.object(self.runner, "read", return_value=view("after_arena")), \
                 patch.object(self.runner, "stable_list", side_effect=list_view), \
@@ -770,7 +770,7 @@ class DailyRunnerTests(unittest.TestCase):
                 patch.object(self.runner, "tap") as tap:
             result = self.runner.run(["宝图任务"])
         self.assertEqual(result["reason"], "completed")
-        for actual, expected in zip(checks, (0, 302, 302), strict=True):
+        for actual, expected in zip(checks, (0, 362, 362), strict=True):
             self.assertAlmostEqual(actual, expected, delta=.002)
         self.assertEqual(tap.call_count, 2)
         self.assertEqual(tap.call_args.args[1], dialog.find("宝图任务", (530, 160, 280, 300)))

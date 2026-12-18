@@ -15,7 +15,7 @@ from quiz_vision import INPUT_PAUSE_SECONDS, TextBlock, join_blocks, random_clic
 
 TOTALS = {"帮派任务": 20, "五环任务": 1, "师门任务": 20, "宝图任务": 15, "卓越竞技场": 3, "大理寺答题": 10,
           "召唤兽比斗：单人": 3}
-WAIT_SECONDS = {"帮派任务": 480, "五环任务": 180, "师门任务": 540, "宝图任务": 300}
+WAIT_SECONDS = {"帮派任务": 480, "五环任务": 180, "师门任务": 540, "宝图任务": 360}
 DAILY_TASK_PROBE_SECONDS = 10
 MAIN_PAGE_WAIT_SECONDS = 1.0
 SUBPAGE_WAIT_SECONDS = MAIN_PAGE_WAIT_SECONDS
@@ -27,6 +27,8 @@ PICKUPS = {"帮派任务": ("帮派总管", "帮派任务"),
            "大理寺答题": ("大理寺官员", "我要参加有奖问答")}
 TABLE = (250, 58, 462, 282)
 DIALOG = (530, 160, 280, 300)
+GUILD_PICKUP_TITLE = (590, 165, 150, 42)
+GUILD_PICKUP_BUTTON = (552, 287, 226, 35)
 DIALOGUE_NAME = (430, 290, 160, 30)
 DIALOGUE_TEXT = (60, 320, 470, 70)
 TRACKER = (677, 104, 151, 104)
@@ -280,8 +282,10 @@ class DailyRunner:
                 self.metrics.duration("progress_callback", started)
 
     def read(self):
+        from game_lock import unlock
         self.dismissed_dialogue = None
-        return self.capture_view()
+        view = self.capture_view()
+        return unlock(self, view) if getattr(self.session, "execute", False) else view
 
     def dismiss_dialogue(self, view, *, read_dialogue=False):
         self.dismissed_dialogue = None
@@ -594,8 +598,14 @@ class DailyRunner:
                 return resume_option
             return option
 
+        def guild_target(current):
+            buttons = [b for b in current.inside(GUILD_PICKUP_BUTTON)
+                       if compact(b.text) == option and contains(GUILD_PICKUP_BUTTON, b.box)]
+            return buttons[0].box if current.text(GUILD_PICKUP_TITLE) == npc and len(buttons) == 1 else None
+
         view = self.until(lambda v: v.tracking() == card.name or
-                          (npc in v.text(DIALOG) and compact(dialog_option(v)).rstrip("！!") in v.text(DIALOG)),
+                          (guild_target(v) is not None if card.name == "帮派任务" else
+                           npc in v.text(DIALOG) and compact(dialog_option(v)).rstrip("！!") in v.text(DIALOG)),
                           f"等待{card.name}领取对话超时，未重复领取。")
         if view.tracking() != card.name:
             document_option = "宝图任务（文牒通关）"
@@ -604,7 +614,10 @@ class DailyRunner:
                 self.tap(view, view.find(document_option, DIALOG))
                 self.treasure_quick_used = True
                 return True
-            self.tap(view, view.find(dialog_option(view), DIALOG))
+            if card.name == "帮派任务":
+                self.tap(view, guild_target(view), locate=guild_target)
+            else:
+                self.tap(view, view.find(dialog_option(view), DIALOG))
             self.sleep(SUBPAGE_WAIT_SECONDS)
             if card.name == "大理寺答题":
                 self.emit("开始大理寺答题，按统一答题设置选择答案。")

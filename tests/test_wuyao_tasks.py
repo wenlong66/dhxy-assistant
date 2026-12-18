@@ -271,7 +271,7 @@ class WuyaoTests(unittest.TestCase):
                 self.assertEqual(session.count, 0)
                 for stage in ("lobby", "combat", "auto", "skill", "result"):
                     self.assertEqual(sum(c[0] == stage for c in session.clicks), 3)
-                for stage, interval in (("matching", 5), ("skill_missing", 30)):
+                for stage, interval in (("matching", 5), ("skill_missing", 10)):
                     captures = [t for scene, t in session.captures if scene == stage]
                     diffs = [b - a for a, b in zip(captures, captures[1:])]
                     self.assertTrue(any(abs(d - interval) < .01 for d in diffs), (stage, diffs))
@@ -285,7 +285,7 @@ class WuyaoTests(unittest.TestCase):
             self.assertAlmostEqual(captured - clicked, 1, delta=.01, msg=scene)
         first_combat = next(i for i, (scene, _) in enumerate(session.captures) if scene == "combat")
         self.assertAlmostEqual(session.captures[first_combat][1] - session.captures[first_combat - 1][1], 5, delta=.01)
-        for scene, interval in (("matching", 5), ("skill_missing", 30)):
+        for scene, interval in (("matching", 5), ("skill_missing", 10)):
             captures = [t for current, t in session.captures if current == scene]
             self.assertTrue(any(abs(b - a - interval) < .01 for a, b in zip(captures, captures[1:])))
 
